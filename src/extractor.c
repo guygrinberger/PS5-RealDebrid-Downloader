@@ -22,8 +22,8 @@
 #include <unistd.h>
 
 #define EXT_MAX_JOBS   64
-#define EXT_IO_BUF     (1024 * 1024)       /* 1 MiB archive read buffer */
-#define EXT_WRITE_BUF  (2 * 1024 * 1024)   /* 2 MiB extraction write batching for PS5 /data SSD */
+#define EXT_IO_BUF     (4 * 1024 * 1024)   /* 4 MiB archive read buffer */
+#define EXT_WRITE_BUF  (4 * 1024 * 1024)   /* 4 MiB x 2 double-buffered async SSD writes */
 
 static pthread_mutex_t g_ext_mx   = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ext_cv   = PTHREAD_COND_INITIALIZER;
@@ -486,23 +486,192 @@ int extractor_list_remote_url(const char *url, const char *doh_url, const char *
     return 0;
 }
 
-static int ext_flush_wbuf(int fd, uint8_t *wbuf, size_t *wlen, const char *rel,
-                          char *err_msg, size_t err_cap) {
-    if (*wlen == 0) return 0;
-    const uint8_t *wp = wbuf;
-    size_t rem = *wlen;
+/* ---- Double-buffered async disk writer (overlaps read/decompress/CRC with SSD pwrite) ---- */
+
+typedef struct {
+    pthread_mutex_t mx;
+    pthread_cond_t  cv_ready;
+    pthread_cond_t  cv_free;
+    pthread_t       thr;
+    int             started;
+    int             fd;
+    char            rel[512];
+    uint8_t        *buf[2];
+    size_t          cap;
+    int             pending_idx; /* -1 if empty, else 0 or 1 */
+    size_t          pending_len;
+    int64_t         pending_off;
+    int             slot_busy[2];
+    int             stop;
+    int             failed;
+    char            err[256];
+} ext_writer_t;
+
+static int ext_pwrite_all(int fd, const uint8_t *buf, size_t len, int64_t off,
+                          const char *rel, char *err_msg, size_t err_cap) {
+    const uint8_t *wp = buf;
+    size_t rem = len;
+    int64_t cur = off;
     while (rem > 0) {
-        ssize_t wr = write(fd, wp, rem);
+        ssize_t wr = pwrite(fd, wp, rem, (off_t)cur);
         if (wr <= 0) {
             snprintf(err_msg, err_cap, "disk write failed on %s: %s", rel, strerror(errno));
-            *wlen = 0;
             return -1;
         }
         wp  += wr;
+        cur += wr;
         rem -= (size_t)wr;
     }
-    *wlen = 0;
     return 0;
+}
+
+static void *ext_writer_thread(void *arg) {
+    ext_writer_t *w = (ext_writer_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&w->mx);
+        while (w->pending_idx < 0 && !w->stop) {
+            pthread_cond_wait(&w->cv_ready, &w->mx);
+        }
+        if (w->pending_idx < 0 && w->stop) {
+            pthread_mutex_unlock(&w->mx);
+            break;
+        }
+        int     bidx = w->pending_idx;
+        size_t  blen = w->pending_len;
+        int64_t boff = w->pending_off;
+        int     fd   = w->fd;
+        w->pending_idx = -1;
+        pthread_cond_broadcast(&w->cv_free);
+        pthread_mutex_unlock(&w->mx);
+
+        char local_err[256] = {0};
+        int rc = 0;
+        if (fd >= 0 && blen > 0) {
+            rc = ext_pwrite_all(fd, w->buf[bidx], blen, boff, w->rel, local_err, sizeof(local_err));
+        }
+
+        pthread_mutex_lock(&w->mx);
+        if (rc != 0 && !w->failed) {
+            w->failed = 1;
+            str_copy(w->err, sizeof(w->err), local_err);
+        }
+        w->slot_busy[bidx] = 0;
+        pthread_cond_broadcast(&w->cv_free);
+        pthread_mutex_unlock(&w->mx);
+    }
+    return NULL;
+}
+
+static ext_writer_t *ext_writer_create(void) {
+    ext_writer_t *w = calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    w->fd          = -1;
+    w->pending_idx = -1;
+    pthread_mutex_init(&w->mx, NULL);
+    pthread_cond_init(&w->cv_ready, NULL);
+    pthread_cond_init(&w->cv_free, NULL);
+
+    static const size_t sizes[] = { EXT_WRITE_BUF, 2 * 1024 * 1024, 1024 * 1024, 256 * 1024 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        uint8_t *b0 = malloc(sizes[i]);
+        uint8_t *b1 = b0 ? malloc(sizes[i]) : NULL;
+        if (b0 && b1) {
+            w->buf[0] = b0;
+            w->buf[1] = b1;
+            w->cap    = sizes[i];
+            break;
+        }
+        free(b0);
+        free(b1);
+    }
+    if (!w->buf[0]) {
+        pthread_cond_destroy(&w->cv_free);
+        pthread_cond_destroy(&w->cv_ready);
+        pthread_mutex_destroy(&w->mx);
+        free(w);
+        return NULL;
+    }
+
+    if (thread_spawn(&w->thr, ext_writer_thread, w) == 0) {
+        w->started = 1;
+    }
+    return w;
+}
+
+static void ext_writer_begin_file(ext_writer_t *w, int fd, const char *rel) {
+    pthread_mutex_lock(&w->mx);
+    w->fd     = fd;
+    w->failed = 0;
+    w->err[0] = '\0';
+    str_copy(w->rel, sizeof(w->rel), rel ? rel : "");
+    pthread_mutex_unlock(&w->mx);
+}
+
+/* Hands off buf[*cur_idx] (len bytes at file offset off) and swaps *cur_idx to the free alternate buffer. */
+static int ext_writer_submit(ext_writer_t *w, int *cur_idx, size_t len, int64_t off,
+                             char *err_msg, size_t err_cap) {
+    if (len == 0) return 0;
+    if (!w->started) {
+        return ext_pwrite_all(w->fd, w->buf[*cur_idx], len, off, w->rel, err_msg, err_cap);
+    }
+
+    int idx = *cur_idx;
+    int next = idx ^ 1;
+    pthread_mutex_lock(&w->mx);
+    while (w->pending_idx >= 0 && !w->failed) {
+        pthread_cond_wait(&w->cv_free, &w->mx);
+    }
+    if (w->failed) {
+        str_copy(err_msg, err_cap, w->err);
+        pthread_mutex_unlock(&w->mx);
+        return -1;
+    }
+    w->slot_busy[idx] = 1;
+    w->pending_idx    = idx;
+    w->pending_len    = len;
+    w->pending_off    = off;
+    pthread_cond_signal(&w->cv_ready);
+
+    /* Ensure the alternate buffer is free before producer starts filling it */
+    while (w->slot_busy[next] && !w->failed) {
+        pthread_cond_wait(&w->cv_free, &w->mx);
+    }
+    int failed = w->failed;
+    if (failed) str_copy(err_msg, err_cap, w->err);
+    pthread_mutex_unlock(&w->mx);
+
+    *cur_idx = next;
+    return failed ? -1 : 0;
+}
+
+static int ext_writer_drain(ext_writer_t *w, char *err_msg, size_t err_cap) {
+    if (!w->started) return 0;
+    pthread_mutex_lock(&w->mx);
+    while (w->pending_idx >= 0 || w->slot_busy[0] || w->slot_busy[1]) {
+        pthread_cond_wait(&w->cv_free, &w->mx);
+    }
+    int failed = w->failed;
+    if (failed) str_copy(err_msg, err_cap, w->err);
+    w->fd = -1;
+    pthread_mutex_unlock(&w->mx);
+    return failed ? -1 : 0;
+}
+
+static void ext_writer_destroy(ext_writer_t *w) {
+    if (!w) return;
+    if (w->started) {
+        pthread_mutex_lock(&w->mx);
+        w->stop = 1;
+        pthread_cond_broadcast(&w->cv_ready);
+        pthread_mutex_unlock(&w->mx);
+        pthread_join(w->thr, NULL);
+    }
+    free(w->buf[0]);
+    free(w->buf[1]);
+    pthread_cond_destroy(&w->cv_free);
+    pthread_cond_destroy(&w->cv_ready);
+    pthread_mutex_destroy(&w->mx);
+    free(w);
 }
 
 static void run_extraction_job(int idx) {
@@ -618,27 +787,25 @@ static void run_extraction_job(int idx) {
     }
 
     uint64_t done_bytes = 0;
+    uint64_t prev_speed_bytes = 0;
     int done_files = 0;
     int64_t t_start = now_ms();
     int64_t last_awake = t_start;
+    int64_t last_prog_ms = t_start;
+    double  ema_bps = 0.0;
     int failed = 0, cancelled = 0;
     char err_msg[256] = {0};
     char *out_path = malloc(STORAGE_PATH_MAX);
     char *parent   = malloc(STORAGE_PATH_MAX);
-    size_t wcap    = EXT_WRITE_BUF;
-    uint8_t *wbuf  = malloc(wcap);
-    if (!wbuf) {
-        wcap = 256 * 1024;
-        wbuf = malloc(wcap);
-    }
-    if (!out_path || !parent || !wbuf) {
+    ext_writer_t *writer = ext_writer_create();
+    if (!out_path || !parent || !writer) {
         archive_read_free(a);
-        free(wbuf); free(out_path); free(parent); free(validated_dest); free(local); free(cfg);
+        ext_writer_destroy(writer);
+        free(out_path); free(parent); free(validated_dest); free(local); free(cfg);
         return;
     }
 
     int r;
-    int64_t last_prog_ms = t_start;
     int unnamed_seq = 0;
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
         if (g_cancel_flags[idx] || !g_running) {
@@ -705,11 +872,15 @@ static void run_extraction_job(int idx) {
             break;
         }
 
+        ext_writer_begin_file(writer, fd, rel);
+
         const void *buff = NULL;
         size_t size = 0;
         la_int64_t offset = 0;
         la_int64_t file_pos = 0;
-        size_t wlen = 0;
+        la_int64_t buf_off  = 0;
+        int        cur_buf  = 0;
+        size_t     wlen     = 0;
         int dr;
         while ((dr = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK || dr == ARCHIVE_WARN) {
             if (g_cancel_flags[idx] || !g_running) {
@@ -717,46 +888,51 @@ static void run_extraction_job(int idx) {
                 break;
             }
             if (offset != file_pos) {
-                if (ext_flush_wbuf(fd, wbuf, &wlen, rel, err_msg, sizeof(err_msg)) != 0) {
-                    failed = 1;
-                    break;
-                }
-                if (lseek(fd, (off_t)offset, SEEK_SET) < 0) {
-                    snprintf(err_msg, sizeof(err_msg), "disk seek failed on %s: %s", rel, strerror(errno));
-                    failed = 1;
-                    break;
+                if (wlen > 0) {
+                    if (ext_writer_submit(writer, &cur_buf, wlen, buf_off, err_msg, sizeof(err_msg)) != 0) {
+                        failed = 1;
+                        break;
+                    }
+                    wlen = 0;
                 }
                 file_pos = offset;
+                buf_off  = offset;
             }
             if (size > 0) {
                 const uint8_t *sp = (const uint8_t *)buff;
                 size_t rem = size;
                 while (rem > 0) {
-                    size_t space = wcap - wlen;
+                    size_t space = writer->cap - wlen;
                     size_t chunk = rem < space ? rem : space;
-                    memcpy(wbuf + wlen, sp, chunk);
+                    memcpy(writer->buf[cur_buf] + wlen, sp, chunk);
                     wlen     += chunk;
                     sp       += chunk;
                     rem      -= chunk;
                     file_pos += (la_int64_t)chunk;
-                    if (wlen >= wcap) {
-                        if (ext_flush_wbuf(fd, wbuf, &wlen, rel, err_msg, sizeof(err_msg)) != 0) {
+                    if (wlen >= writer->cap) {
+                        if (ext_writer_submit(writer, &cur_buf, wlen, buf_off, err_msg, sizeof(err_msg)) != 0) {
                             failed = 1;
                             break;
                         }
+                        wlen    = 0;
+                        buf_off = file_pos;
                     }
                 }
                 if (failed) break;
                 done_bytes += size;
 
                 int64_t now = now_ms();
-                if (now - last_prog_ms >= 200 || wlen == 0) {
-                    last_prog_ms = now;
-                    int64_t elapsed = now - t_start;
-                    double bps = elapsed > 0 ? ((double)done_bytes * 1000.0 / (double)elapsed) : 0.0;
+                int64_t dt  = now - last_prog_ms;
+                if (dt >= 400) {
+                    double inst_bps = (done_bytes >= prev_speed_bytes)
+                                      ? ((double)(done_bytes - prev_speed_bytes) * 1000.0 / (double)dt)
+                                      : 0.0;
+                    ema_bps = (ema_bps <= 1.0) ? inst_bps : (0.35 * inst_bps + 0.65 * ema_bps);
+                    last_prog_ms     = now;
+                    prev_speed_bytes = done_bytes;
                     pthread_mutex_lock(&g_ext_mx);
                     g_jobs[idx].bytes_done = done_bytes;
-                    g_jobs[idx].speed_bps  = bps;
+                    g_jobs[idx].speed_bps  = ema_bps;
                     pthread_mutex_unlock(&g_ext_mx);
                 }
 
@@ -767,9 +943,12 @@ static void run_extraction_job(int idx) {
             }
         }
         if (!cancelled && !failed && wlen > 0) {
-            if (ext_flush_wbuf(fd, wbuf, &wlen, rel, err_msg, sizeof(err_msg)) != 0) {
+            if (ext_writer_submit(writer, &cur_buf, wlen, buf_off, err_msg, sizeof(err_msg)) != 0) {
                 failed = 1;
             }
+        }
+        if (ext_writer_drain(writer, err_msg, sizeof(err_msg)) != 0 && !cancelled) {
+            failed = 1;
         }
         close(fd);
 
@@ -840,7 +1019,7 @@ static void run_extraction_job(int idx) {
             platform_notify("Archive Extracted", msg);
         }
     }
-    free(wbuf);
+    ext_writer_destroy(writer);
     free(out_path);
     free(parent);
     free(validated_dest);

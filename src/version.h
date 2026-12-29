@@ -2,7 +2,7 @@
 
 #define APP_NAME            "PS5 Real-Debrid Downloader"
 #define APP_SHORT_NAME      "RD-Drop PS5"
-#define APP_VERSION         "1.2.0"
+#define APP_VERSION         "1.2.1"
 #define APP_MIN_FW_STR      "14.42"
 #define APP_MIN_FW_BCD      0x14420000u
 #define APP_DEFAULT_PORT    8190

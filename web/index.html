@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="rd-ps5-version" content="1.2.0">
+<meta name="rd-ps5-version" content="1.2.1">
 <title>PS5 Real-Debrid Downloader</title>
 <style>
 :root {
@@ -591,7 +591,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
   const DEMO = {
     status: {
       ok: true,
-      app: { name: "PS5 Real-Debrid Downloader", version: "1.2.0", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
+      app: { name: "PS5 Real-Debrid Downloader", version: "1.2.1", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
       system: { platform: "PS5", model: "CFI-2000 (PS5 Slim)", firmware: "14.42", fw_supported: true, lan_ip: "192.168.1.42", uptime_sec: 14820 },
       config: {
         has_api_key: true, rd_api_key: "RD7X••••••••K92M", default_path: "/data/downloads",
@@ -713,7 +713,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
     }
     if (path === "/api/storage/sha256") return Promise.resolve({ ok: true, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
     if (path === "/api/storage/pkg_inspect") return Promise.resolve({ ok: true, format: "PS5 PKG", content_id: "HB0001-PPSA99999_00-SAMPLEHOMEBREW01", title_id: "PPSA99999", file_size: 325000000 });
-    if (path === "/api/update/check") return Promise.resolve({ ok: true, current: "1.2.0", latest: "1.2.0", update_available: false, url: "https://github.com/guygrinberger/PS5-RealDebrid-Downloader/releases" });
+    if (path === "/api/update/check") return Promise.resolve({ ok: true, current: "1.2.1", latest: "1.2.1", update_available: false, url: "https://github.com/guygrinberger/PS5-RealDebrid-Downloader/releases" });
     return Promise.resolve({ ok: true });
   }
 

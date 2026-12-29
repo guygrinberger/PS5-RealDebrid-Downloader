@@ -307,6 +307,42 @@ int main(void) {
     free(rar_bytes);
     http_global_cleanup();
 
+    /* 6. Multi-buffer (> 9 MiB) async double-buffered writer SHA-256 integrity test */
+    size_t big_sz = 9 * 1024 * 1024 + 1234;
+    uint8_t *big_buf = malloc(big_sz);
+    assert(big_buf != NULL);
+    for (size_t i = 0; i < big_sz; i++) big_buf[i] = (uint8_t)((i * 73 + 11) & 0xFF);
+    char want_big_sha[65];
+    sha256_bytes(big_buf, big_sz, want_big_sha);
+
+    char big_zip[512];
+    snprintf(big_zip, sizeof(big_zip), "%s/big_async.zip", tmp);
+    struct archive *ba = archive_write_new();
+    assert(ba != NULL);
+    assert(archive_write_set_format_zip(ba) == ARCHIVE_OK);
+    assert(archive_write_set_format_option(ba, "zip", "compression", "store") == ARCHIVE_OK);
+    assert(archive_write_open_filename(ba, big_zip) == ARCHIVE_OK);
+    struct archive_entry *be = archive_entry_new();
+    archive_entry_set_pathname(be, "payload/big.bin");
+    archive_entry_set_size(be, (la_int64_t)big_sz);
+    archive_entry_set_filetype(be, AE_IFREG);
+    archive_entry_set_perm(be, 0644);
+    assert(archive_write_header(ba, be) == ARCHIVE_OK);
+    assert(archive_write_data(ba, big_buf, big_sz) == (la_ssize_t)big_sz);
+    archive_entry_free(be);
+    archive_write_close(ba);
+    archive_write_free(ba);
+    free(big_buf);
+
+    int id6 = extractor_enqueue(big_zip, tmp, "", 1, 0, err, sizeof(err));
+    assert(id6 > 0);
+    extract_job_t j6 = wait_job(id6);
+    assert(j6.state == EXT_DONE && j6.files_done == 1 && j6.bytes_done == big_sz);
+    snprintf(out_file, sizeof(out_file), "%s/big_async/payload/big.bin", tmp);
+    char got_big_sha[65];
+    assert(sha256_file(out_file, got_big_sha, NULL) == 0);
+    assert(strcmp(got_big_sha, want_big_sha) == 0);
+
     extractor_shutdown();
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
