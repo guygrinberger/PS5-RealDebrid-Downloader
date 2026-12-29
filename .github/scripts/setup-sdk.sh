@@ -113,8 +113,9 @@ tar xf libarchive.tar.gz
     --without-lzo2 --without-lz4 --without-nettle --without-openssl --without-cng \
     --with-mbedtls --with-zlib --with-bz2lib --with-lzma --with-zstd
   make -j"$JOBS" libarchive.la > /dev/null
-  cp libarchive/.libs/libarchive.a "$SDK/target/lib/"
-  cp libarchive/archive.h libarchive/archive_entry.h "$SDK/target/include/"
+  make install-libLTLIBRARIES install-includeHEADERS > /dev/null
+  test -f "$SDK/target/lib/libarchive.a" || cp .libs/libarchive.a "$SDK/target/lib/"
+  test -f "$SDK/target/include/archive.h" || cp libarchive/archive.h libarchive/archive_entry.h "$SDK/target/include/"
 )
 
 echo "== [8/8] libcurl $CURL_VERSION (mbedTLS + zlib + DoH for nanoDNS)"
