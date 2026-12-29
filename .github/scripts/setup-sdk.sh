@@ -15,7 +15,7 @@ ZLIB_VERSION="${ZLIB_VERSION:-1.3.1}"
 BZIP2_VERSION="${BZIP2_VERSION:-1.0.8}"
 XZ_VERSION="${XZ_VERSION:-5.6.4}"
 ZSTD_VERSION="${ZSTD_VERSION:-1.5.7}"
-LIBARCHIVE_VERSION="${LIBARCHIVE_VERSION:-3.7.7}"
+LIBARCHIVE_VERSION="${LIBARCHIVE_VERSION:-3.8.12}"
 CURL_VERSION="${CURL_VERSION:-8.18.0}"
 
 SDK="${PS5_PAYLOAD_SDK:?set PS5_PAYLOAD_SDK}"
@@ -110,7 +110,7 @@ tar xf libarchive.tar.gz
     sed -i 's/window_size > (64 \* 1024 \* 1024)/window_size > (1024 * 1024 * 1024)/' libarchive/archive_read_support_format_rar5.c
   fi
   CC=prospero-clang AR=prospero-ar NM=prospero-nm RANLIB=prospero-ranlib \
-    CPPFLAGS="-I$SDK/target/include" LDFLAGS="-L$SDK/target/lib" CFLAGS="-Os" \
+    CPPFLAGS="-I$SDK/target/include" LDFLAGS="-L$SDK/target/lib" CFLAGS="-O2 -march=znver2" \
     ./configure --quiet --host=x86_64-pc-freebsd --prefix="$SDK/target" \
     --enable-static --disable-shared \
     --disable-bsdtar --disable-bsdcpio --disable-bsdcat --disable-bsdunzip \

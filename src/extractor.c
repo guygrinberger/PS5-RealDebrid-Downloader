@@ -20,7 +20,8 @@
 #include <unistd.h>
 
 #define EXT_MAX_JOBS   64
-#define EXT_IO_BUF     (256 * 1024)
+#define EXT_IO_BUF     (1024 * 1024)       /* 1 MiB archive read buffer */
+#define EXT_WRITE_BUF  (2 * 1024 * 1024)   /* 2 MiB extraction write batching for PS5 /data SSD */
 
 static pthread_mutex_t g_ext_mx   = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ext_cv   = PTHREAD_COND_INITIALIZER;
@@ -59,12 +60,45 @@ int extractor_entry_path_safe(const char *entry_path) {
     return 1;
 }
 
+static const char *entry_name_utf8(struct archive_entry *entry) {
+    const char *pn = archive_entry_pathname_utf8(entry);
+    if (!pn || !pn[0]) pn = archive_entry_pathname(entry);
+    return pn;
+}
+
 static struct archive *open_archive_reader(const char *path, const char *password,
                                            const app_config_t *cfg) {
     struct archive *a = archive_read_new();
     if (!a) return NULL;
-    archive_read_support_filter_all(a);
-    archive_read_support_format_all(a);
+
+    /* Pin archive format by magic bytes at offset 0!
+     * Critical: libarchive's seekable ZIP bidder scans the tail of the file for PK\x05\x06
+     * and can outbid RAR4/RAR5/7z/TAR if a stored archive happens to contain a .zip near EOF. */
+    uint8_t magic[512];
+    ssize_t mn = 0;
+    int mfd = open(path, O_RDONLY);
+    if (mfd >= 0) {
+        mn = read(mfd, magic, sizeof(magic));
+        close(mfd);
+    }
+
+    if (mn >= 8 && memcmp(magic, "Rar!\x1a\x07\x01\x00", 8) == 0) {
+        archive_read_support_format_rar5(a);
+    } else if (mn >= 7 && memcmp(magic, "Rar!\x1a\x07\x00", 7) == 0) {
+        archive_read_support_format_rar(a);
+    } else if (mn >= 6 && memcmp(magic, "7z\xbc\xaf\x27\x1c", 6) == 0) {
+        archive_read_support_format_7zip(a);
+    } else if (mn >= 4 && magic[0] == 'P' && magic[1] == 'K' &&
+               ((magic[2] == 3 && magic[3] == 4) ||
+                (magic[2] == 5 && magic[3] == 6) ||
+                (magic[2] == 7 && magic[3] == 8))) {
+        archive_read_support_format_zip(a);
+    } else if (mn >= 262 && memcmp(magic + 257, "ustar", 5) == 0) {
+        archive_read_support_format_tar(a);
+    } else {
+        archive_read_support_filter_all(a);
+        archive_read_support_format_all(a);
+    }
 
     if (password && password[0]) {
         archive_read_add_passphrase(a, password);
@@ -116,38 +150,71 @@ int extractor_list_entries(const char *archive_path, const char *password,
     uint64_t total = 0;
     struct archive_entry *entry = NULL;
     int r;
-    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
-        if (len == cap) {
-            if (cap >= 4096) break;
-            cap *= 2;
-            archive_entry_info_t *nl = realloc(list, cap * sizeof(*nl));
-            if (!nl) { free(list); archive_read_free(a); return -1; }
-            list = nl;
+    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
+        int is_dir  = (archive_entry_filetype(entry) == AE_IFDIR) ? 1 : 0;
+        int64_t sz  = archive_entry_size(entry);
+        uint64_t us = (!is_dir && sz > 0) ? (uint64_t)sz : 0;
+        total += us;
+
+        if (len < 4096) {
+            if (len == cap) {
+                cap *= 2;
+                if (cap > 4096) cap = 4096;
+                archive_entry_info_t *nl = realloc(list, cap * sizeof(*nl));
+                if (!nl) { free(list); archive_read_free(a); return -1; }
+                list = nl;
+            }
+            archive_entry_info_t *it = &list[len++];
+            memset(it, 0, sizeof(*it));
+            const char *pn = entry_name_utf8(entry);
+            str_copy(it->pathname, sizeof(it->pathname), pn ? pn : "");
+            it->is_dir    = is_dir;
+            it->size      = us;
+            it->encrypted = archive_entry_is_encrypted(entry) ? 1 : 0;
         }
-        archive_entry_info_t *it = &list[len++];
-        memset(it, 0, sizeof(*it));
-        const char *pn = archive_entry_pathname(entry);
-        str_copy(it->pathname, sizeof(it->pathname), pn ? pn : "");
-        it->is_dir    = (archive_entry_filetype(entry) == AE_IFDIR) ? 1 : 0;
-        int64_t sz    = archive_entry_size(entry);
-        it->size      = (!it->is_dir && sz > 0) ? (uint64_t)sz : 0;
-        it->encrypted = archive_entry_is_encrypted(entry) ? 1 : 0;
-        total += it->size;
-        archive_read_data_skip(a);
+        int sr = archive_read_data_skip(a);
+        if (sr != ARCHIVE_OK && sr != ARCHIVE_WARN) {
+            r = sr;
+            break;
+        }
     }
 
-    if (r != ARCHIVE_EOF && r != ARCHIVE_OK && len == 0) {
+    if (r != ARCHIVE_EOF) {
         const char *emsg = archive_error_string(a);
-        str_copy(err, err_cap, emsg ? emsg : "failed to read archive headers");
-        free(list);
-        archive_read_free(a);
-        return -1;
+        log_warn("extract: preview %s stopped early (r=%d, format=%s): %s",
+                 resolved, r, archive_format_name(a) ? archive_format_name(a) : "unknown",
+                 emsg ? emsg : "read error");
+        if (len == 0) {
+            str_copy(err, err_cap, emsg ? emsg : "failed to read archive headers");
+            free(list);
+            archive_read_free(a);
+            return -1;
+        }
     }
 
     archive_read_free(a);
     *out_entries = list;
     *out_count   = len;
     if (out_total_bytes) *out_total_bytes = total;
+    return 0;
+}
+
+static int ext_flush_wbuf(int fd, uint8_t *wbuf, size_t *wlen, const char *rel,
+                          char *err_msg, size_t err_cap) {
+    if (*wlen == 0) return 0;
+    const uint8_t *wp = wbuf;
+    size_t rem = *wlen;
+    while (rem > 0) {
+        ssize_t wr = write(fd, wp, rem);
+        if (wr <= 0) {
+            snprintf(err_msg, err_cap, "disk write failed on %s: %s", rel, strerror(errno));
+            *wlen = 0;
+            return -1;
+        }
+        wp  += wr;
+        rem -= (size_t)wr;
+    }
+    *wlen = 0;
     return 0;
 }
 
@@ -178,14 +245,18 @@ static void run_extraction_job(int idx) {
         return;
     }
     struct archive_entry *entry = NULL;
-    while (archive_read_next_header(scan, &entry) == ARCHIVE_OK) {
+    int sr;
+    while ((sr = archive_read_next_header(scan, &entry)) == ARCHIVE_OK || sr == ARCHIVE_WARN) {
         if (archive_entry_filetype(entry) != AE_IFDIR) {
             total_files++;
             int64_t sz = archive_entry_size(entry);
             if (sz > 0) total_bytes += (uint64_t)sz;
         }
-        archive_read_data_skip(scan);
+        if (archive_read_data_skip(scan) < ARCHIVE_WARN) break;
     }
+    const char *fmt_name = archive_format_name(scan);
+    char fmt_copy[64];
+    str_copy(fmt_copy, sizeof(fmt_copy), fmt_name ? fmt_name : "archive");
     archive_read_free(scan);
 
     /* Compute final destination directory */
@@ -243,8 +314,9 @@ static void run_extraction_job(int idx) {
     g_jobs[idx].files_total = total_files;
     pthread_mutex_unlock(&g_ext_mx);
 
-    log_info("extract: starting job #%d: %s -> %s (%d files)",
-             local->id, local->archive_path, validated_dest, total_files);
+    log_info("extract: starting job #%d (%s): %s -> %s (%d files, %llu bytes)",
+             local->id, fmt_copy, local->archive_path, validated_dest,
+             total_files, (unsigned long long)total_bytes);
 
     /* Step 2: Actual extraction with Zip-Slip protection & live progress */
     struct archive *a = open_archive_reader(local->archive_path, local->password, cfg);
@@ -266,19 +338,26 @@ static void run_extraction_job(int idx) {
     char err_msg[256] = {0};
     char *out_path = malloc(STORAGE_PATH_MAX);
     char *parent   = malloc(STORAGE_PATH_MAX);
-    if (!out_path || !parent) {
+    size_t wcap    = EXT_WRITE_BUF;
+    uint8_t *wbuf  = malloc(wcap);
+    if (!wbuf) {
+        wcap = 256 * 1024;
+        wbuf = malloc(wcap);
+    }
+    if (!out_path || !parent || !wbuf) {
         archive_read_free(a);
-        free(out_path); free(parent); free(validated_dest); free(local); free(cfg);
+        free(wbuf); free(out_path); free(parent); free(validated_dest); free(local); free(cfg);
         return;
     }
 
     int r;
-    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+    int64_t last_prog_ms = t_start;
+    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
         if (g_cancel_flags[idx] || !g_running) {
             cancelled = 1;
             break;
         }
-        const char *pn = archive_entry_pathname(entry);
+        const char *pn = entry_name_utf8(entry);
         if (!extractor_entry_path_safe(pn)) {
             snprintf(err_msg, sizeof(err_msg), "blocked unsafe path traversal entry: %s", pn ? pn : "(null)");
             failed = 1;
@@ -330,40 +409,67 @@ static void run_extraction_job(int idx) {
         const void *buff = NULL;
         size_t size = 0;
         la_int64_t offset = 0;
+        la_int64_t file_pos = 0;
+        size_t wlen = 0;
         int dr;
-        while ((dr = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK) {
+        while ((dr = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK || dr == ARCHIVE_WARN) {
             if (g_cancel_flags[idx] || !g_running) {
                 cancelled = 1;
                 break;
             }
+            if (offset != file_pos) {
+                if (ext_flush_wbuf(fd, wbuf, &wlen, rel, err_msg, sizeof(err_msg)) != 0) {
+                    failed = 1;
+                    break;
+                }
+                if (lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+                    snprintf(err_msg, sizeof(err_msg), "disk seek failed on %s: %s", rel, strerror(errno));
+                    failed = 1;
+                    break;
+                }
+                file_pos = offset;
+            }
             if (size > 0) {
-                const uint8_t *wp = (const uint8_t *)buff;
+                const uint8_t *sp = (const uint8_t *)buff;
                 size_t rem = size;
                 while (rem > 0) {
-                    ssize_t wr = write(fd, wp, rem);
-                    if (wr <= 0) {
-                        snprintf(err_msg, sizeof(err_msg), "disk write failed on %s: %s", rel, strerror(errno));
-                        failed = 1;
-                        break;
+                    size_t space = wcap - wlen;
+                    size_t chunk = rem < space ? rem : space;
+                    memcpy(wbuf + wlen, sp, chunk);
+                    wlen     += chunk;
+                    sp       += chunk;
+                    rem      -= chunk;
+                    file_pos += (la_int64_t)chunk;
+                    if (wlen >= wcap) {
+                        if (ext_flush_wbuf(fd, wbuf, &wlen, rel, err_msg, sizeof(err_msg)) != 0) {
+                            failed = 1;
+                            break;
+                        }
                     }
-                    wp  += wr;
-                    rem -= (size_t)wr;
                 }
                 if (failed) break;
                 done_bytes += size;
 
                 int64_t now = now_ms();
-                int64_t elapsed = now - t_start;
-                double bps = elapsed > 0 ? ((double)done_bytes * 1000.0 / (double)elapsed) : 0.0;
-                pthread_mutex_lock(&g_ext_mx);
-                g_jobs[idx].bytes_done = done_bytes;
-                g_jobs[idx].speed_bps  = bps;
-                pthread_mutex_unlock(&g_ext_mx);
+                if (now - last_prog_ms >= 200 || wlen == 0) {
+                    last_prog_ms = now;
+                    int64_t elapsed = now - t_start;
+                    double bps = elapsed > 0 ? ((double)done_bytes * 1000.0 / (double)elapsed) : 0.0;
+                    pthread_mutex_lock(&g_ext_mx);
+                    g_jobs[idx].bytes_done = done_bytes;
+                    g_jobs[idx].speed_bps  = bps;
+                    pthread_mutex_unlock(&g_ext_mx);
+                }
 
                 if (cfg->keep_awake && now - last_awake > 20000) {
                     platform_keep_awake();
                     last_awake = now;
                 }
+            }
+        }
+        if (!cancelled && !failed && wlen > 0) {
+            if (ext_flush_wbuf(fd, wbuf, &wlen, rel, err_msg, sizeof(err_msg)) != 0) {
+                failed = 1;
             }
         }
         close(fd);
@@ -387,6 +493,7 @@ static void run_extraction_job(int idx) {
 
         done_files++;
         pthread_mutex_lock(&g_ext_mx);
+        g_jobs[idx].bytes_done = done_bytes;
         g_jobs[idx].files_done = done_files;
         pthread_mutex_unlock(&g_ext_mx);
     }
@@ -434,6 +541,7 @@ static void run_extraction_job(int idx) {
             platform_notify("Archive Extracted", msg);
         }
     }
+    free(wbuf);
     free(out_path);
     free(parent);
     free(validated_dest);

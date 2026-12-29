@@ -49,6 +49,64 @@ static void make_targz(const char *path, const char *entry_name, const char *con
     archive_write_free(a);
 }
 
+static uint32_t test_crc32(const uint8_t *buf, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+        }
+    }
+    return ~crc;
+}
+
+static void rar4_append_stored(FILE *f, const char *name, const uint8_t *data, size_t len) {
+    size_t nlen = strlen(name);
+    uint16_t hsz = (uint16_t)(32 + nlen);
+    uint8_t *hdr = calloc(1, hsz);
+    assert(hdr != NULL);
+    uint32_t fcrc = test_crc32(data, len);
+    hdr[2]  = 0x74; /* FILE_HEAD */
+    hdr[3]  = 0x00; hdr[4] = 0x80; /* LONG_BLOCK */
+    hdr[5]  = (uint8_t)(hsz & 0xFF); hdr[6] = (uint8_t)(hsz >> 8);
+    hdr[7]  = (uint8_t)(len & 0xFF); hdr[8] = (uint8_t)((len >> 8) & 0xFF);
+    hdr[9]  = (uint8_t)((len >> 16) & 0xFF); hdr[10] = (uint8_t)((len >> 24) & 0xFF);
+    memcpy(hdr + 11, hdr + 7, 4); /* UNP_SIZE == PACK_SIZE */
+    hdr[15] = 0x03; /* Unix */
+    hdr[16] = (uint8_t)(fcrc & 0xFF); hdr[17] = (uint8_t)((fcrc >> 8) & 0xFF);
+    hdr[18] = (uint8_t)((fcrc >> 16) & 0xFF); hdr[19] = (uint8_t)((fcrc >> 24) & 0xFF);
+    hdr[24] = 20;   /* UNP_VER */
+    hdr[25] = 0x30; /* STORE */
+    hdr[26] = (uint8_t)(nlen & 0xFF); hdr[27] = (uint8_t)(nlen >> 8);
+    hdr[28] = 0xA4; hdr[29] = 0x81; /* 0100644 */
+    memcpy(hdr + 32, name, nlen);
+    uint32_t hcrc = test_crc32(hdr + 2, (size_t)hsz - 2);
+    hdr[0] = (uint8_t)(hcrc & 0xFF);
+    hdr[1] = (uint8_t)((hcrc >> 8) & 0xFF);
+    assert(fwrite(hdr, 1, hsz, f) == hsz);
+    assert(fwrite(data, 1, len, f) == len);
+    free(hdr);
+}
+
+static void make_rar4_with_inner_zip(const char *rar_path, const char *inner_zip_path) {
+    char *zbuf = NULL;
+    size_t zlen = 0;
+    assert(read_entire_file(inner_zip_path, &zbuf, &zlen, 1024 * 1024) == 0);
+    FILE *f = fopen(rar_path, "wb");
+    assert(f != NULL);
+    const uint8_t mark[7]    = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 };
+    const uint8_t main_h[13] = { 0xCF, 0x90, 0x73, 0x00, 0x00, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t end_h[7]   = { 0xC4, 0x3D, 0x7B, 0x00, 0x40, 0x07, 0x00 };
+    assert(fwrite(mark, 1, sizeof(mark), f) == sizeof(mark));
+    assert(fwrite(main_h, 1, sizeof(main_h), f) == sizeof(main_h));
+    const char *pkg_data = "OUTER_RAR4_GAME_PAYLOAD_OK";
+    rar4_append_stored(f, "GameFolder/outer_game.pkg", (const uint8_t *)pkg_data, strlen(pkg_data));
+    rar4_append_stored(f, "Backports/nested_patch.zip", (const uint8_t *)zbuf, zlen);
+    assert(fwrite(end_h, 1, sizeof(end_h), f) == sizeof(end_h));
+    fclose(f);
+    free(zbuf);
+}
+
 static extract_job_t wait_job(int id) {
     extract_job_t j;
     for (int i = 0; i < 200; i++) {
@@ -123,6 +181,29 @@ int main(void) {
     assert(id3 > 0);
     extract_job_t j3 = wait_job(id3);
     assert(j3.state == EXT_FAILED && strstr(j3.error, "path traversal") != NULL);
+
+    /* 4. Regression: Stored RAR4 containing an inner ZIP near EOF MUST open as RAR4, NOT ZIP! */
+    char inner_zip[512], trap_rar[512];
+    snprintf(inner_zip, sizeof(inner_zip), "%s/inner_src.zip", tmp);
+    snprintf(trap_rar, sizeof(trap_rar), "%s/game_pack.rar", tmp);
+    make_zip(inner_zip, "common/etc/inner_zip_trap.dat", "SHOULD_NOT_HIJACK_RAR4");
+    make_rar4_with_inner_zip(trap_rar, inner_zip);
+
+    entries = NULL; cnt = 0; total = 0;
+    assert(extractor_list_entries(trap_rar, "", &entries, &cnt, &total, err, sizeof(err)) == 0);
+    assert(cnt == 2);
+    assert(strcmp(entries[0].pathname, "GameFolder/outer_game.pkg") == 0);
+    assert(strcmp(entries[1].pathname, "Backports/nested_patch.zip") == 0);
+    free(entries);
+
+    int id4 = extractor_enqueue(trap_rar, tmp, "", 1, 0, err, sizeof(err));
+    assert(id4 > 0);
+    extract_job_t j4 = wait_job(id4);
+    assert(j4.state == EXT_DONE && j4.files_done == 2);
+    snprintf(out_file, sizeof(out_file), "%s/game_pack/GameFolder/outer_game.pkg", tmp);
+    assert(read_entire_file(out_file, &read_buf, NULL, 4096) == 0);
+    assert(strcmp(read_buf, "OUTER_RAR4_GAME_PAYLOAD_OK") == 0);
+    free(read_buf);
 
     extractor_shutdown();
     char cmd[600];
