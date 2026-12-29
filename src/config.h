@@ -18,7 +18,7 @@ typedef struct {
     char             default_path[CFG_PATH_MAX];
     char             doh_url[256];
     char             theme[32];
-    int              connections;          /* 1..32 per download (default 24) */
+    int              connections;          /* 0 = Auto (8..64), 1..64 = fixed (default 0) */
     int              max_concurrent;       /* 1..3 simultaneous downloads (default 2) */
     int              speed_limit_kbps;     /* 0 = unlimited */
     int              auto_extract;         /* 1 = automatically extract archives */

@@ -44,7 +44,7 @@
   <tr>
     <td colspan="2" align="center">
       <img src="docs/img/dashboard.png" alt="Main Download & Queue Dashboard" width="100%"/><br/>
-      <sub><b>Main Dashboard</b> — Paste Real-Debrid / hoster / magnet links, upload <code>.torrent</code> files, pick any mounted Sony disk with live free-space gauges, monitor 8-connection downloads, and track live archive extractions.</sub>
+      <sub><b>Main Dashboard</b> — Paste Real-Debrid / hoster / magnet links, upload <code>.torrent</code> files, pick any mounted Sony disk with live free-space gauges, monitor Adaptive Auto-Scaling (up to 64 connections) downloads, and track live archive extractions.</sub>
     </td>
   </tr>
   <tr>
@@ -85,8 +85,10 @@
 - **Unrestrict Preview**: Inspect the resolved filename, file size, hoster, and archive detection *before* committing disk space.
 - **Real-Debrid Cloud Browser**: Browse, search, download to PS5, or delete items from both **My RD Downloads** and **My RD Torrents** right inside the web UI.
 
-### 2. Blazing-Fast Multi-Connection Downloader
-- **Segmented HTTP Range Engine (1–32 Parallel Connections)**: Splits downloads into parallel byte ranges written concurrently via thread-safe `pwrite()` with 2–4 MiB write batching and 512 KiB socket buffers — saturating PS5 Gigabit Ethernet / Wi-Fi 6!
+### 2. Blazing-Fast Gigabit Multi-Connection Downloader
+- **Adaptive Auto-Scaling + Up to 64 Parallel Connections**: Default **Auto mode** starts at 8 connections and probes `8 → 16 → 24 → 32 → 48 → 64` every 4 seconds, locking onto the highest sustainable throughput and backing off automatically if a hoster returns HTTP 429/503 — or pick any fixed connection count (`1–64`).
+- **Dynamic Segment Work-Stealing**: Up to 256 dynamic byte-range segments; as fast workers finish, they split the largest remaining active segment in half so slow straggler streams never bottleneck the finish — and resuming an older download automatically scales up into more connections without losing downloaded bytes.
+- **PS5 Zen 2 Hardware Crypto & Fast TCP**: Compiled with **AMD Zen 2 AES-NI / PCLMULQDQ** hardware TLS decryption (`mbedTLS` `-O3 -march=znver2 -maes -mpclmul`), **2 MiB `SO_RCVBUF` TCP window scaling** + `TCP_NODELAY`, `512 KiB` libcurl receive buffers, and `1–4 MiB` `pwrite()` write batching to saturate Gigabit Ethernet (900+ Mbps) and Wi-Fi 6!
 - **True Pause & Resume**: Persists per-segment byte progress to `.rdmeta` alongside `.rdpart` so paused or interrupted transfers resume cleanly without re-downloading completed chunks.
 - **Automatic Retry & Single-Stream Fallback**: Automatically retries transient CDN drops with exponential backoff and falls back cleanly when a server does not advertise `Accept-Ranges: bytes`.
 - **Queue & Bandwidth Controls**: Configurable concurrent downloads (`1–3`), global speed limit (`KB/s`), pause/resume/retry/cancel per job or all at once, smoothed live speed (`MB/s` + `Mbps`), ETA, and file collision policy (`Auto-Rename`, `Overwrite`, `Skip`).
@@ -162,11 +164,11 @@ Open http://<PS5-IP>:8190 in your browser
 flowchart LR
     Browser["Phone / PC Browser\nhttp://&lt;PS5-IP&gt;:8190"] <-->|"HTTP + JSON\n(X-RD-PS5 CSRF guard)"| Web["Embedded Web Server\nsrc/web.c (auto IP re-bind)"]
     Web <--> RD["Real-Debrid API v1.0\nsrc/realdebrid.c"]
-    Web <--> DL["Multi-Conn Downloader\nsrc/downloader.c\n(1–32 Range threads + 4 MiB pwrite)"]
+    Web <--> DL["Adaptive Downloader\nsrc/downloader.c\n(Auto 8–64 conns · work-stealing · 2 MiB SO_RCVBUF)"]
     Web <--> EXT["Archive Extractor\nsrc/extractor.c\n(libarchive: ZIP/RAR5/7Z/TAR/XZ/ZST)"]
     Web <--> FS["Sony Storage Manager\nsrc/storage.c\n(/data · /mnt/ext* · /mnt/usb*)"]
 
-    RD & DL -->|"libcurl + mbedTLS\nEmbedded Mozilla CA\nDoH 1.1.1.1 (nanoDNS safe)"| Net["Real-Debrid API & CDN"]
+    RD & DL -->|"libcurl + mbedTLS (Zen 2 AES-NI)\nEmbedded Mozilla CA\nDoH 1.1.1.1 (nanoDNS safe)"| Net["Real-Debrid API & CDN"]
     DL -->|"Auto-Extract Handoff"| EXT
     DL & EXT -->|"Toast & Keep-Awake"| PS5["PS5 System Services\n(FW 14.42+ · libSceNotification)"]
 ```

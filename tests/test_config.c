@@ -17,7 +17,7 @@ int main(void) {
     config_init(tmp, "/data");
     app_config_t cfg;
     config_get(&cfg);
-    assert(cfg.connections == 24);
+    assert(cfg.connections == 0);      /* default 0 = Adaptive Auto (8..64) */
     assert(cfg.auto_extract == 1);
     assert(strcmp(cfg.default_path, "/data/downloads") == 0);
 
@@ -29,7 +29,7 @@ int main(void) {
 
     config_get(&cfg);
     assert(strcmp(cfg.rd_api_key, "MY_SECRET_TOKEN_98765") == 0);
-    assert(cfg.connections == 32);     /* clamped */
+    assert(cfg.connections == 64);     /* clamped */
     assert(cfg.max_concurrent == 3);   /* clamped */
     assert(cfg.delete_after_extract == 1);
     assert(cfg.num_passwords == 2);
@@ -53,6 +53,11 @@ int main(void) {
     config_get(&cfg);
     assert(strcmp(cfg.rd_api_key, "MY_SECRET_TOKEN_98765") == 0);
     assert(cfg.connections == 6);
+
+    /* Explicit 0 (Auto) is preserved and negative values clamp to 0 */
+    assert(config_update_from_json("{\"connections\":-5}", err, sizeof(err)) == 0);
+    config_get(&cfg);
+    assert(cfg.connections == 0);
 
     char f[512];
     snprintf(f, sizeof(f), "%s/config.json", tmp);

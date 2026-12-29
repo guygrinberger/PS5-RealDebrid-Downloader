@@ -51,6 +51,7 @@ PS5 Real-Debrid Downloader automatically scans all genuine mounted storage parti
 - **Magnet Links**: Paste any `magnet:?xt=...` URI. The console submits it to Real-Debrid, selects all files, waits for Real-Debrid cloud caching/download, and automatically pulls the resulting files to your PS5 disk.
 - **`.torrent` Upload**: Click **Upload .torrent** to send a `.torrent` file directly from your phone or PC straight into Real-Debrid and download the result onto your console.
 - **Real-Debrid Cloud Tab**: Access your existing **My RD Downloads** and **My RD Torrents** directly without copy-pasting links.
+- **Connections & Adaptive Auto-Scaling (`0` = Auto, or `1–64`)**: By default (`0`), the downloader automatically ramps connections `8 → 16 → 24 → 32 → 48 → 64` using dynamic segment work-stealing, 2 MiB TCP `SO_RCVBUF` window scaling, and Zen 2 hardware AES-NI TLS acceleration to saturate Gigabit links while automatically stepping back on HTTP 429/503 pushback. You can override this globally in Settings or per download in the queue form.
 
 ---
 

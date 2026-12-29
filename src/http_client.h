@@ -24,6 +24,8 @@ void http_global_cleanup(void);
 
 /* Applies embedded Mozilla CA roots + nanoDNS DoH bypass (for non-local URLs) to a CURL handle. */
 void http_apply_common(void *curl_handle, const char *url, const char *doh_url);
+/* Enables high-throughput TCP tuning (SO_RCVBUF up to 2 MiB + TCP_NODELAY) before connect(). */
+void http_enable_fast_tcp(void *curl_handle);
 
 int  http_request(const char *method,
                   const char *url,

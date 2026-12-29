@@ -25,6 +25,8 @@ static int g_srv_fd = -1;
 static int g_port = 0;
 static unsigned char *g_big_data = NULL;
 static size_t g_big_len = 2 * 1024 * 1024 + 1337; /* > 2 MiB to trigger 8-conn segmented download */
+static unsigned char *g_steal_data = NULL;
+static size_t g_steal_len = 12 * 1024 * 1024 + 777; /* 12 MiB to test dynamic work-stealing + resume split */
 static unsigned char *g_zip_data = NULL;
 static size_t g_zip_len = 0;
 static int g_tor_selected = 0;
@@ -100,6 +102,41 @@ static void *conn_handler(void *arg) {
             send_all_buf(c, hdr, (size_t)hn);
             send_all_buf(c, g_big_data, g_big_len);
         }
+    } else if (strstr(req, "GET /files/steal.bin ") || strstr(req, "GET /files/resume_fast.bin ")) {
+        int slow_first = (strstr(req, "GET /files/steal.bin ") != NULL);
+        const char *rng = strstr(req, "Range: bytes=");
+        if (!rng) rng = strstr(req, "range: bytes=");
+        if (rng) {
+            long long s = 0, e = (long long)g_steal_len - 1;
+            rng += 13;
+            if (sscanf(rng, "%lld-%lld", &s, &e) < 1) { s = 0; e = (long long)g_steal_len - 1; }
+            if (e >= (long long)g_steal_len) e = (long long)g_steal_len - 1;
+            size_t len = (size_t)(e - s + 1);
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n"
+                              "Content-Range: bytes %lld-%lld/%zu\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                              s, e, g_steal_len, len);
+            send_all_buf(c, hdr, (size_t)hn);
+            if (slow_first && s == 0 && len > 1024) {
+                /* Throttle the first worker so faster workers deterministically steal its back half */
+                size_t off = 0;
+                while (off < len) {
+                    size_t chunk = (len - off) > 32768 ? 32768 : (len - off);
+                    ssize_t wr = send(c, g_steal_data + s + off, chunk, MSG_NOSIGNAL);
+                    if (wr <= 0) break;
+                    off += (size_t)wr;
+                    usleep(1500);
+                }
+            } else {
+                send_all_buf(c, g_steal_data + s, len);
+            }
+        } else {
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                              g_steal_len);
+            send_all_buf(c, hdr, (size_t)hn);
+            send_all_buf(c, g_steal_data, g_steal_len);
+        }
     } else if (strstr(req, "GET /files/game_pack.zip ")) {
         /* No Accept-Ranges: exercises single-stream fallback + auto-extract */
         int hn = snprintf(hdr, sizeof(hdr),
@@ -139,12 +176,18 @@ static dl_job_snapshot_t wait_dl(int id) {
 }
 
 int main(void) {
-    /* Generate deterministic 2+ MiB binary file */
+    /* Generate deterministic 2+ MiB and 12+ MiB binary files */
     g_big_data = malloc(g_big_len);
     assert(g_big_data != NULL);
     for (size_t i = 0; i < g_big_len; i++) g_big_data[i] = (unsigned char)((i * 31 + 7) & 0xFF);
     char expected_sha[65];
     sha256_bytes(g_big_data, g_big_len, expected_sha);
+
+    g_steal_data = malloc(g_steal_len);
+    assert(g_steal_data != NULL);
+    for (size_t i = 0; i < g_steal_len; i++) g_steal_data[i] = (unsigned char)((i * 131 + 19) & 0xFF);
+    char expected_steal_sha[65];
+    sha256_bytes(g_steal_data, g_steal_len, expected_steal_sha);
 
     char tmp[] = "/tmp/ps5rd_dl_XXXXXX";
     assert(mkdtemp(tmp) != NULL);
@@ -243,6 +286,52 @@ int main(void) {
     dl_job_snapshot_t s3 = wait_dl(id3);
     assert(s3.state == DL_DONE);
 
+    /* Test 4: Dynamic segment work-stealing (slow straggler stolen mid-flight -> exact SHA-256) */
+    char steal_url[256];
+    snprintf(steal_url, sizeof(steal_url), "http://127.0.0.1:%d/files/steal.bin", g_port);
+    dl_add_opts_t opts4 = { .auto_extract = 0, .delete_after_extract = 0, .extract_subfolder = 1, .bypass_rd = 1, .connections = 2 };
+    str_copy(opts4.dest_dir, sizeof(opts4.dest_dir), tmp);
+    int id4 = downloader_add_url(steal_url, &opts4, err, sizeof(err));
+    assert(id4 > 0);
+    dl_job_snapshot_t s4 = wait_dl(id4);
+    assert(s4.state == DL_DONE);
+    assert(s4.num_segments >= 3); /* worker 1 stole half of slow worker 0's segment! */
+    assert(s4.bytes_done == g_steal_len);
+    char steal_sha[65];
+    assert(sha256_file(s4.final_path, steal_sha, NULL) == 0);
+    assert(strcmp(steal_sha, expected_steal_sha) == 0);
+
+    /* Test 5: Resume re-splitting (1-segment partial .rdmeta resumed in Auto mode -> scales up!) */
+    char part5[512], meta5[512], meta_json[256];
+    snprintf(part5, sizeof(part5), "%s/resume_test.bin.rdpart", tmp);
+    snprintf(meta5, sizeof(meta5), "%s/resume_test.bin.rdmeta", tmp);
+    size_t pre_done = 1024 * 1024;
+    FILE *pf = fopen(part5, "wb");
+    assert(pf != NULL);
+    assert(fwrite(g_steal_data, 1, pre_done, pf) == pre_done);
+    assert(fseeko(pf, (off_t)(g_steal_len - 1), SEEK_SET) == 0);
+    assert(fputc(0, pf) != EOF);
+    fclose(pf);
+    snprintf(meta_json, sizeof(meta_json), "{\"total\":%zu,\"segs\":[[0,%zu,%zu,0]]}",
+             g_steal_len, g_steal_len - 1, pre_done);
+    assert(write_file_atomic(meta5, meta_json, strlen(meta_json)) == 0);
+
+    char resume_url[256];
+    snprintf(resume_url, sizeof(resume_url), "http://127.0.0.1:%d/files/resume_fast.bin", g_port);
+    dl_add_opts_t opts5 = { .auto_extract = 0, .delete_after_extract = 0, .extract_subfolder = 1, .bypass_rd = 1, .connections = 0 };
+    str_copy(opts5.dest_dir, sizeof(opts5.dest_dir), tmp);
+    str_copy(opts5.filename, sizeof(opts5.filename), "resume_test.bin");
+    int id5 = downloader_add_url(resume_url, &opts5, err, sizeof(err));
+    assert(id5 > 0);
+    dl_job_snapshot_t s5 = wait_dl(id5);
+    assert(s5.state == DL_DONE);
+    assert(s5.auto_mode == 1);
+    assert(s5.num_segments >= 2); /* 1-segment resume automatically split across Auto workers */
+    assert(s5.bytes_done == g_steal_len);
+    char resume_sha[65];
+    assert(sha256_file(s5.final_path, resume_sha, NULL) == 0);
+    assert(strcmp(resume_sha, expected_steal_sha) == 0);
+
     downloader_shutdown();
     extractor_shutdown();
     g_stop = 1;
@@ -251,6 +340,7 @@ int main(void) {
     pthread_join(sthr, NULL);
     http_global_cleanup();
     free(g_big_data);
+    free(g_steal_data);
     free(g_zip_data);
 
     char cmd[600];

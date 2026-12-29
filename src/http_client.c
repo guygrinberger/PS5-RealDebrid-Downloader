@@ -2,16 +2,20 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "http_client.h"
+#include "log.h"
 #include "util.h"
 #include "version.h"
 #include "../assets/cacert_pem.h"
 
 #include <curl/curl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 
 static pthread_once_t g_curl_once = PTHREAD_ONCE_INIT;
 
@@ -48,6 +52,44 @@ void http_apply_common(void *curl_handle, const char *url, const char *doh_url) 
     if (doh_url && doh_url[0] && !url_is_local(url)) {
         curl_easy_setopt(c, CURLOPT_DOH_URL, doh_url);
     }
+}
+
+static volatile int g_rcvbuf_logged = 0;
+
+static int fast_sockopt_cb(void *clientp, curl_socket_t curlfd, curlsocktype purpose) {
+    (void)clientp;
+    if (purpose != CURLSOCKTYPE_IPCXN) return CURL_SOCKOPT_OK;
+
+    int on = 1;
+    setsockopt(curlfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+
+    int before = 0, after = 0;
+    socklen_t len = sizeof(before);
+    getsockopt(curlfd, SOL_SOCKET, SO_RCVBUF, &before, &len);
+
+    /* Step down gracefully if kernel caps kern.ipc.maxsockbuf below 2 MiB */
+    static const int targets[] = { 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024 };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        int want = targets[i];
+        if (before >= want) { after = before; break; }
+        if (setsockopt(curlfd, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want)) == 0) {
+            len = sizeof(after);
+            getsockopt(curlfd, SOL_SOCKET, SO_RCVBUF, &after, &len);
+            if (after > before) break;
+        }
+    }
+    if (!__atomic_exchange_n(&g_rcvbuf_logged, 1, __ATOMIC_ACQ_REL)) {
+        log_info("http: fast TCP enabled (SO_RCVBUF %d KB -> %d KB, TCP_NODELAY=1)",
+                 before / 1024, after / 1024);
+    }
+    return CURL_SOCKOPT_OK;
+}
+
+void http_enable_fast_tcp(void *curl_handle) {
+    CURL *c = (CURL *)curl_handle;
+    curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, fast_sockopt_cb);
+    curl_easy_setopt(c, CURLOPT_SOCKOPTDATA, NULL);
+    curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L);
 }
 
 typedef struct {

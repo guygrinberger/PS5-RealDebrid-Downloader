@@ -417,6 +417,7 @@ static void parse_add_opts_json(const json_val_t *j, dl_add_opts_t *opts) {
     opts->auto_extract         = -1;
     opts->delete_after_extract = -1;
     opts->extract_subfolder    = -1;
+    opts->connections          = -1;
     if (!j || j->type != JSON_OBJ) return;
 
     const json_val_t *v;
@@ -427,7 +428,7 @@ static void parse_add_opts_json(const json_val_t *j, dl_add_opts_t *opts) {
     if ((v = json_obj_get(j, "delete_after_extract"))) opts->delete_after_extract = json_as_bool(v, 0);
     if ((v = json_obj_get(j, "extract_subfolder")))    opts->extract_subfolder = json_as_bool(v, 1);
     if ((v = json_obj_get(j, "bypass_rd")))            opts->bypass_rd = json_as_bool(v, 0);
-    if ((v = json_obj_get(j, "connections")))          opts->connections = (int)json_as_i64(v, 0);
+    if ((v = json_obj_get(j, "connections")))          opts->connections = (int)json_as_i64(v, -1);
 }
 
 static void handle_downloads_add(int fd, const char *body) {
@@ -482,6 +483,7 @@ static void handle_downloads_torrent(int fd, const http_req_t *req) {
     opts->auto_extract         = -1;
     opts->delete_after_extract = -1;
     opts->extract_subfolder    = -1;
+    opts->connections          = -1;
     char val[512];
     if (query_param(req->query, "dest_dir", val, sizeof(val))) str_copy(opts->dest_dir, sizeof(opts->dest_dir), val);
     if (query_param(req->query, "auto_extract", val, sizeof(val))) opts->auto_extract = atoi(val) ? 1 : 0;

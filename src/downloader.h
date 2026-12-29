@@ -3,7 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DL_MAX_SEGMENTS 32
+#define DL_MAX_CONNS    64
+#define DL_MAX_SEGMENTS 256
 
 typedef enum {
     DL_QUEUED = 0,
@@ -21,7 +22,7 @@ typedef struct {
     int  delete_after_extract;  /* -1 = use global config, 0 = no, 1 = yes */
     int  extract_subfolder;     /* -1 = use global config, 0 = no, 1 = yes */
     int  bypass_rd;             /* 1 = download directly without calling RD unrestrict */
-    int  connections;           /* 0 = use global config, 1..16 override */
+    int  connections;           /* -1 = use global config, 0 = Auto (8..64), 1..64 = fixed */
     char dest_dir[512];         /* empty = use config.default_path */
     char filename[256];         /* optional custom filename override */
     char password[128];         /* optional link / archive password */
@@ -42,6 +43,8 @@ typedef struct {
     double     speed_bps;
     int        eta_sec;
     int        active_conns;
+    int        target_conns;
+    int        auto_mode;
     int        num_segments;
     int        is_archive;
     int        auto_extract;

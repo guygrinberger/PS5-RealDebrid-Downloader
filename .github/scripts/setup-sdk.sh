@@ -40,15 +40,17 @@ test -x "$SDK/bin/prospero-clang" || { echo "PS5 Payload SDK did not install to 
 export PATH="$SDK/bin:$PATH"
 mkdir -p "$SDK/target/include" "$SDK/target/lib"
 
-echo "== [2/8] mbedTLS $MBEDTLS_VERSION (with pthread thread-safety enabled)"
+echo "== [2/8] mbedTLS $MBEDTLS_VERSION (Zen 2 AES-NI/CLMUL + pthread thread-safety)"
 wget -q -O mbedtls.tar.gz "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v$MBEDTLS_VERSION.tar.gz"
 tar xf mbedtls.tar.gz
 (
   cd "mbedtls-$MBEDTLS_VERSION"
-  # CRITICAL on PS5: enable pthread locking for multi-connection HTTPS + DoH!
+  # CRITICAL on PS5: enable pthread locking for multi-connection HTTPS + DoH,
+  # and hardware AES-NI / PCLMULQDQ acceleration for PS5 AMD Zen 2!
   python3 scripts/config.py set MBEDTLS_THREADING_C
   python3 scripts/config.py set MBEDTLS_THREADING_PTHREAD
-  make CC=prospero-clang AR=prospero-ar RANLIB=prospero-ranlib CFLAGS="-Os" lib -j"$JOBS" > /dev/null
+  python3 scripts/config.py set MBEDTLS_AESNI_C
+  make CC=prospero-clang AR=prospero-ar RANLIB=prospero-ranlib CFLAGS="-O3 -march=znver2 -maes -mpclmul" lib -j"$JOBS" > /dev/null
   cp -R include/mbedtls include/psa "$SDK/target/include/"
   cp library/lib{mbedtls,mbedx509,mbedcrypto}.a "$SDK/target/lib/"
 )
@@ -121,12 +123,13 @@ tar xf libarchive.tar.gz
   test -f "$SDK/target/include/archive.h" || cp libarchive/archive.h libarchive/archive_entry.h "$SDK/target/include/"
 )
 
-echo "== [8/8] libcurl $CURL_VERSION (mbedTLS + zlib + DoH for nanoDNS)"
+echo "== [8/8] libcurl $CURL_VERSION (Zen 2 optimized + mbedTLS AES-NI + zlib + DoH)"
 wget -q -O curl.tar.xz "https://curl.se/download/curl-$CURL_VERSION.tar.xz"
 tar xf curl.tar.xz
 (
   cd "curl-$CURL_VERSION"
   CC=prospero-clang AR=prospero-ar NM=prospero-nm RANLIB=prospero-ranlib \
+    CFLAGS="-O3 -march=znver2" \
     CPPFLAGS="-I$SDK/target/include" LDFLAGS="-L$SDK/target/lib" \
     ./configure --quiet --prefix="$SDK/target" --host=x86_64-pc-freebsd \
     --enable-static --disable-shared \

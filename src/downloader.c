@@ -23,17 +23,23 @@
 
 #define DL_MAX_JOBS         128
 #define DL_MAX_HISTORY      120
-#define DL_MIN_SEG_BYTES    (1024ULL * 1024ULL) /* >= 1 MiB eligible for multi-connection */
-#define DL_SEG_BUF_FAST     (4 * 1024 * 1024)   /* 4 MiB pwrite batching (<= 16 conns) */
-#define DL_SEG_BUF_MANY     (2 * 1024 * 1024)   /* 2 MiB pwrite batching (17..32 conns) */
+#define DL_MIN_SEG_BYTES    (1024ULL * 1024ULL)       /* >= 1 MiB eligible for multi-connection */
+#define DL_MIN_SPLIT_BYTES  (2ULL * 1024ULL * 1024ULL)/* min 2 MiB half when stealing (>= 4 MiB rem) */
+#define DL_SEG_BUF_16       (4 * 1024 * 1024)         /* 4 MiB pwrite batching (<= 16 conns) */
+#define DL_SEG_BUF_32       (2 * 1024 * 1024)         /* 2 MiB pwrite batching (17..32 conns) */
+#define DL_SEG_BUF_64       (1 * 1024 * 1024)         /* 1 MiB pwrite batching (33..64 conns) */
+#define DL_SINGLE_BUF_SZ    (1 * 1024 * 1024)         /* 1 MiB write buffer for single-stream */
 #define DL_SEG_MAX_RETRIES  4
 #define DL_RD_POLL_MAX_SEC  600
+#define DL_AUTO_WINDOW_MS   4000
 
 typedef struct {
     int64_t start;
-    int64_t end;        /* inclusive */
-    int64_t done;       /* bytes persisted relative to start */
-    int     finished;
+    int64_t end;        /* inclusive; may only shrink under seg_mx when stolen */
+    int64_t done;       /* bytes persisted via pwrite() relative to start */
+    int64_t buffered;   /* bytes reserved/buffered in owner's RAM buffer */
+    int     owner;      /* worker_idx owning this segment, or -1 if unclaimed */
+    int     finished;   /* 1 when start + done > end */
 } dl_seg_t;
 
 typedef struct {
@@ -57,7 +63,7 @@ typedef struct {
     char       rd_torrent_id[64];
 
     int        bypass_rd;
-    int        req_connections;
+    int        req_connections; /* -1 = global config, 0 = Auto, 1..64 = fixed */
     int        auto_extract;
     int        delete_after_extract;
     int        extract_subfolder;
@@ -65,8 +71,9 @@ typedef struct {
     int        extract_job_id;
 
     int        num_segments;
-    dl_seg_t   segs[DL_MAX_SEGMENTS];
     int        active_conns;
+    int        target_conns;
+    int        auto_mode;
     uint64_t   bytes_done;
     uint64_t   bytes_total;
     double     speed_bps;
@@ -213,7 +220,7 @@ static void save_meta_file(const char *meta_path, uint64_t total, int nsegs, con
 
 static int load_meta_file(const char *meta_path, uint64_t expected_total, int *out_nsegs, dl_seg_t *segs) {
     char *buf = NULL;
-    if (read_entire_file(meta_path, &buf, NULL, 64 * 1024) != 0 || !buf) return -1;
+    if (read_entire_file(meta_path, &buf, NULL, 128 * 1024) != 0 || !buf) return -1;
     json_val_t *j = json_parse(buf);
     free(buf);
     if (!j || j->type != JSON_OBJ) { json_free(j); return -1; }
@@ -228,12 +235,15 @@ static int load_meta_file(const char *meta_path, uint64_t expected_total, int *o
         segs[i].start    = json_as_i64(json_arr_get(row, 0), 0);
         segs[i].end      = json_as_i64(json_arr_get(row, 1), 0);
         segs[i].done     = json_as_i64(json_arr_get(row, 2), 0);
+        segs[i].buffered = 0;
+        segs[i].owner    = -1;
         segs[i].finished = (int)json_as_i64(json_arr_get(row, 3), 0);
         if (segs[i].start < 0 || segs[i].end < segs[i].start ||
             segs[i].done < 0 || segs[i].done > (segs[i].end - segs[i].start + 1)) {
             json_free(j);
             return -1;
         }
+        if ((segs[i].start + segs[i].done) > segs[i].end) segs[i].finished = 1;
     }
     json_free(j);
     *out_nsegs = (int)n;
@@ -266,31 +276,50 @@ static int choose_final_path(const char *dest_dir, const char *filename,
     return -1;
 }
 
-/* ---- Multi-connection segmented transfer with 1 MiB write buffering + shared DNS cache ---- */
+/* ---- Dynamic 64-conn work-stealing + adaptive auto-scaling segmented engine ---- */
+
+typedef struct seg_ctx seg_ctx_t;
 
 typedef struct {
-    dl_slot_t      *slot;
-    int             fd;
-    char            url[2048];
-    char            doh_url[256];
-    int             speed_limit_kbps;
-    int             num_segs;
-    dl_seg_t        segs[DL_MAX_SEGMENTS];
-    pthread_mutex_t seg_mx;
-    pthread_mutex_t dns_mx;
-    CURLSH         *share;
-    volatile int    abort_all;
-    char            err[256];
-    int64_t         last_meta_ms;
-} seg_ctx_t;
-
-typedef struct {
-    seg_ctx_t *ctx;
-    int        seg_idx;
-    uint8_t   *wbuf;
-    size_t     wlen;
-    size_t     wcap;
+    seg_ctx_t   *ctx;
+    int          worker_idx;
+    int          seg_idx;
+    CURL        *curl;
+    uint8_t     *wbuf;
+    size_t       wlen;
+    size_t       wcap;
+    int64_t      req_start;
+    int64_t      req_end;
+    int          checked_http;
+    long         bad_range_http;
+    int          hit_shrunk_end;
+    volatile int retire;
+    volatile int exited;
 } seg_worker_arg_t;
+
+struct seg_ctx {
+    dl_slot_t        *slot;
+    int               fd;
+    char              url[2048];
+    char              doh_url[256];
+    int               speed_limit_kbps;
+    int               auto_mode;
+    int               init_conns;
+    volatile int      target_conns;
+    int               num_segs;
+    dl_seg_t          segs[DL_MAX_SEGMENTS];
+    seg_worker_arg_t  workers[DL_MAX_CONNS];
+    pthread_t         threads[DL_MAX_CONNS];
+    int               launched[DL_MAX_CONNS];
+    pthread_mutex_t   seg_mx;
+    pthread_mutex_t   dns_mx;
+    pthread_mutex_t   meta_mx;
+    CURLSH           *share;
+    volatile int      abort_all;
+    volatile int      rate_limit_hits;
+    char              err[256];
+    int64_t           last_meta_ms;
+};
 
 static void curl_share_lock_cb(CURL *handle, curl_lock_data data, curl_lock_access access, void *userptr) {
     (void)handle; (void)data; (void)access;
@@ -302,6 +331,77 @@ static void curl_share_unlock_cb(CURL *handle, curl_lock_data data, void *userpt
     (void)handle; (void)data;
     seg_ctx_t *ctx = (seg_ctx_t *)userptr;
     pthread_mutex_unlock(&ctx->dns_mx);
+}
+
+/* Claims an unclaimed unfinished segment, or steals the back half of the largest active segment. */
+static int claim_or_steal_segment(seg_ctx_t *ctx, int worker_idx, int *out_retiring_busy) {
+    if (out_retiring_busy) *out_retiring_busy = 0;
+    pthread_mutex_lock(&ctx->seg_mx);
+
+    /* 1. First claim any unclaimed unfinished segment (initial, resumed, or released by retiring worker) */
+    for (int i = 0; i < ctx->num_segs; i++) {
+        dl_seg_t *g = &ctx->segs[i];
+        if (!g->finished && g->owner < 0) {
+            if ((g->start + g->done) > g->end) {
+                g->finished = 1;
+                continue;
+            }
+            g->owner    = worker_idx;
+            g->buffered = 0;
+            pthread_mutex_unlock(&ctx->seg_mx);
+            return i;
+        }
+    }
+
+    /* 2. Steal the back half of the active segment with the most remaining bytes */
+    int retiring_busy = 0;
+    int best_idx = -1;
+    int64_t best_rem = 0;
+    for (int i = 0; i < ctx->num_segs; i++) {
+        dl_seg_t *g = &ctx->segs[i];
+        if (g->finished) continue;
+        if (g->owner >= 0 && g->owner < DL_MAX_CONNS &&
+            __atomic_load_n(&ctx->workers[g->owner].retire, __ATOMIC_ACQUIRE)) {
+            retiring_busy = 1;
+        }
+        int64_t cur_pos = g->start + g->done + g->buffered;
+        int64_t rem     = (g->end - cur_pos) + 1;
+        if (rem >= (int64_t)(2ULL * DL_MIN_SPLIT_BYTES) && rem > best_rem) {
+            best_rem = rem;
+            best_idx = i;
+        }
+    }
+
+    if (best_idx >= 0 && ctx->num_segs < DL_MAX_SEGMENTS) {
+        dl_seg_t *v     = &ctx->segs[best_idx];
+        int64_t cur_pos = v->start + v->done + v->buffered;
+        int64_t half    = best_rem / 2;
+        int64_t mid     = (cur_pos + half) & ~((int64_t)65535);
+        if (mid < cur_pos + (int64_t)DL_MIN_SPLIT_BYTES) mid = cur_pos + half;
+        if (mid > cur_pos && mid <= v->end) {
+            int new_idx = ctx->num_segs++;
+            dl_seg_t *ns = &ctx->segs[new_idx];
+            ns->start    = mid;
+            ns->end      = v->end;
+            ns->done     = 0;
+            ns->buffered = 0;
+            ns->owner    = worker_idx;
+            ns->finished = 0;
+            v->end       = mid - 1;
+
+            int total_segs = ctx->num_segs;
+            pthread_mutex_unlock(&ctx->seg_mx);
+
+            pthread_mutex_lock(&g_dl_mx);
+            ctx->slot->num_segments = total_segs;
+            pthread_mutex_unlock(&g_dl_mx);
+            return new_idx;
+        }
+    }
+
+    pthread_mutex_unlock(&ctx->seg_mx);
+    if (out_retiring_busy) *out_retiring_busy = retiring_busy;
+    return -1;
 }
 
 static int seg_flush_buffer(seg_worker_arg_t *wa, int force_meta) {
@@ -316,8 +416,12 @@ static int seg_flush_buffer(seg_worker_arg_t *wa, int force_meta) {
     while (rem > 0) {
         ssize_t wr = pwrite(ctx->fd, wp, rem, (off_t)off);
         if (wr <= 0) {
+            wa->wlen = 0;
             pthread_mutex_lock(&ctx->seg_mx);
-            snprintf(ctx->err, sizeof(ctx->err), "disk write failed: %s", strerror(errno));
+            seg->buffered = 0;
+            if (!ctx->err[0]) {
+                snprintf(ctx->err, sizeof(ctx->err), "disk write failed: %s", strerror(errno));
+            }
             ctx->abort_all = 1;
             pthread_mutex_unlock(&ctx->seg_mx);
             return -1;
@@ -331,23 +435,40 @@ static int seg_flush_buffer(seg_worker_arg_t *wa, int force_meta) {
     wa->wlen = 0;
 
     pthread_mutex_lock(&ctx->seg_mx);
-    seg->done += (int64_t)flushed;
+    seg->done    += (int64_t)flushed;
+    seg->buffered = 0;
     uint64_t total_done = 0;
-    for (int i = 0; i < ctx->num_segs; i++) total_done += (uint64_t)ctx->segs[i].done;
+    int nsegs = ctx->num_segs;
+    for (int i = 0; i < nsegs; i++) total_done += (uint64_t)ctx->segs[i].done;
     int64_t now = now_ms();
     int save_now = force_meta || (now - ctx->last_meta_ms >= 2000);
-    if (save_now) ctx->last_meta_ms = now;
-    dl_seg_t snap[DL_MAX_SEGMENTS];
-    if (save_now) memcpy(snap, ctx->segs, sizeof(snap));
+    dl_seg_t *snap = NULL;
+    if (save_now) {
+        snap = malloc((size_t)nsegs * sizeof(*snap));
+        if (snap) {
+            memcpy(snap, ctx->segs, (size_t)nsegs * sizeof(*snap));
+            ctx->last_meta_ms = now;
+        } else {
+            save_now = 0;
+        }
+    }
     pthread_mutex_unlock(&ctx->seg_mx);
 
     pthread_mutex_lock(&g_dl_mx);
     slot->bytes_done = total_done;
     pthread_mutex_unlock(&g_dl_mx);
 
-    if (save_now) {
-        save_meta_file(slot->meta_path, slot->bytes_total, ctx->num_segs, snap);
+    if (save_now && snap) {
+        if (force_meta) {
+            pthread_mutex_lock(&ctx->meta_mx);
+            save_meta_file(slot->meta_path, slot->bytes_total, nsegs, snap);
+            pthread_mutex_unlock(&ctx->meta_mx);
+        } else if (pthread_mutex_trylock(&ctx->meta_mx) == 0) {
+            save_meta_file(slot->meta_path, slot->bytes_total, nsegs, snap);
+            pthread_mutex_unlock(&ctx->meta_mx);
+        }
     }
+    free(snap);
     return 0;
 }
 
@@ -357,23 +478,63 @@ static size_t seg_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
     dl_slot_t *slot = ctx->slot;
     size_t n = size * nmemb;
 
-    if (ctx->abort_all || slot->pause_req || slot->cancel_req || !g_running) return 0;
+    if (ctx->abort_all || slot->pause_req || slot->cancel_req ||
+        __atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE) || !g_running) {
+        return 0;
+    }
     if (n == 0) return 0;
 
-    dl_seg_t *seg = &ctx->segs[wa->seg_idx];
-    int64_t remain = (seg->end - seg->start + 1) - (seg->done + (int64_t)wa->wlen);
-    if (remain <= 0) return 0;
-    size_t to_take = (size_t)((int64_t)n > remain ? remain : (int64_t)n);
+    /* Guard against proxies/CDNs that silently ignore Range: bytes=X-Y and return HTTP 200 from byte 0 */
+    if (!wa->checked_http) {
+        long code = 0;
+        curl_easy_getinfo(wa->curl, CURLINFO_RESPONSE_CODE, &code);
+        wa->checked_http = 1;
+        if (wa->req_start > 0 && code != 206) {
+            wa->bad_range_http = code;
+            return 0;
+        }
+    }
 
+    dl_seg_t *seg = &ctx->segs[wa->seg_idx];
     size_t off = 0;
-    while (off < to_take) {
+    int hit_shrunk = 0;
+
+    while (off < n) {
         size_t space = wa->wcap - wa->wlen;
-        size_t chunk = (to_take - off) < space ? (to_take - off) : space;
+        if (space == 0) {
+            if (seg_flush_buffer(wa, 0) != 0) return 0;
+            space = wa->wcap - wa->wlen;
+        }
+
+        /* Atomically check seg->end and reserve bytes in seg->buffered so no thief steals them */
+        pthread_mutex_lock(&ctx->seg_mx);
+        int64_t seg_end = seg->end;
+        int64_t cur_pos = seg->start + seg->done + (int64_t)wa->wlen;
+        int64_t remain  = (seg_end - cur_pos) + 1;
+        if (remain <= 0) {
+            wa->hit_shrunk_end = 1;
+            pthread_mutex_unlock(&ctx->seg_mx);
+            return 0;
+        }
+        size_t want = n - off;
+        if ((int64_t)want > remain) want = (size_t)remain;
+        size_t chunk = want < space ? want : space;
+        seg->buffered = (int64_t)(wa->wlen + chunk);
+        if ((cur_pos + (int64_t)chunk) > seg_end && seg_end < wa->req_end) {
+            hit_shrunk = 1;
+        }
+        pthread_mutex_unlock(&ctx->seg_mx);
+
         memcpy(wa->wbuf + wa->wlen, ptr + off, chunk);
         wa->wlen += chunk;
         off += chunk;
+
         if (wa->wlen >= wa->wcap) {
             if (seg_flush_buffer(wa, 0) != 0) return 0;
+        }
+        if (hit_shrunk) {
+            wa->hit_shrunk_end = 1;
+            return 0;
         }
     }
     return n;
@@ -382,7 +543,8 @@ static size_t seg_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 static int seg_xfer_cb(void *clientp, curl_off_t dlt, curl_off_t dln, curl_off_t ult, curl_off_t uln) {
     (void)dlt; (void)dln; (void)ult; (void)uln;
     seg_worker_arg_t *wa = (seg_worker_arg_t *)clientp;
-    if (wa->ctx->abort_all || wa->ctx->slot->pause_req || wa->ctx->slot->cancel_req || !g_running) {
+    if (wa->ctx->abort_all || wa->ctx->slot->pause_req || wa->ctx->slot->cancel_req ||
+        __atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE) || !g_running) {
         return 1;
     }
     return 0;
@@ -392,136 +554,262 @@ static void *seg_worker_thread(void *arg) {
     seg_worker_arg_t *wa = (seg_worker_arg_t *)arg;
     seg_ctx_t *ctx = wa->ctx;
     dl_slot_t *slot = ctx->slot;
-    dl_seg_t *seg = &ctx->segs[wa->seg_idx];
 
-    wa->wcap = (ctx->num_segs <= 16) ? DL_SEG_BUF_FAST : DL_SEG_BUF_MANY;
+    /* Memory-capped write batching: <= 80 MiB even at full 64 parallel connections */
+    if (ctx->auto_mode) {
+        wa->wcap = (wa->worker_idx < 16) ? DL_SEG_BUF_32 : DL_SEG_BUF_64;
+    } else if (ctx->init_conns <= 16) {
+        wa->wcap = DL_SEG_BUF_16;
+    } else if (ctx->init_conns <= 32) {
+        wa->wcap = DL_SEG_BUF_32;
+    } else {
+        wa->wcap = DL_SEG_BUF_64;
+    }
     wa->wbuf = malloc(wa->wcap);
     wa->wlen = 0;
     if (!wa->wbuf) {
-        /* Fallback to smaller 256 KiB buffer if memory is tight */
         wa->wcap = 256 * 1024;
         wa->wbuf = malloc(wa->wcap);
     }
     if (!wa->wbuf) {
         pthread_mutex_lock(&ctx->seg_mx);
-        str_copy(ctx->err, sizeof(ctx->err), "out of memory allocating write buffer");
+        if (!ctx->err[0]) str_copy(ctx->err, sizeof(ctx->err), "out of memory allocating write buffer");
         ctx->abort_all = 1;
         pthread_mutex_unlock(&ctx->seg_mx);
+        __atomic_store_n(&wa->exited, 1, __ATOMIC_RELEASE);
         return NULL;
     }
+
+    CURL *c = curl_easy_init();
+    if (!c) {
+        free(wa->wbuf);
+        wa->wbuf = NULL;
+        pthread_mutex_lock(&ctx->seg_mx);
+        if (!ctx->err[0]) str_copy(ctx->err, sizeof(ctx->err), "curl_easy_init failed");
+        ctx->abort_all = 1;
+        pthread_mutex_unlock(&ctx->seg_mx);
+        __atomic_store_n(&wa->exited, 1, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    wa->curl = c;
+
+    /* Persistent handle per worker: keeps TLS/TCP alive across stolen segments */
+    http_apply_common(c, ctx->url, ctx->doh_url);
+    http_enable_fast_tcp(c);
+    if (ctx->share) curl_easy_setopt(c, CURLOPT_SHARE, ctx->share);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, seg_write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, wa);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, seg_xfer_cb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, wa);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 524288L);
 
     pthread_mutex_lock(&g_dl_mx);
     slot->active_conns++;
     pthread_mutex_unlock(&g_dl_mx);
 
-    for (int attempt = 0; attempt <= DL_SEG_MAX_RETRIES; attempt++) {
-        if (ctx->abort_all || slot->pause_req || slot->cancel_req || !g_running) break;
-
-        int64_t cur_start = seg->start + seg->done;
-        if (cur_start > seg->end) {
-            seg->finished = 1;
-            break;
-        }
-
-        CURL *c = curl_easy_init();
-        if (!c) {
-            pthread_mutex_lock(&ctx->seg_mx);
-            str_copy(ctx->err, sizeof(ctx->err), "curl_easy_init failed");
-            ctx->abort_all = 1;
-            pthread_mutex_unlock(&ctx->seg_mx);
-            break;
-        }
-
-        char range_hdr[96];
-        snprintf(range_hdr, sizeof(range_hdr), "%lld-%lld", (long long)cur_start, (long long)seg->end);
-
-        http_apply_common(c, ctx->url, ctx->doh_url);
-        if (ctx->share) curl_easy_setopt(c, CURLOPT_SHARE, ctx->share);
-        curl_easy_setopt(c, CURLOPT_RANGE, range_hdr);
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, seg_write_cb);
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, wa);
-        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, seg_xfer_cb);
-        curl_easy_setopt(c, CURLOPT_XFERINFODATA, wa);
-        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 524288L);
-        if (ctx->speed_limit_kbps > 0) {
-            curl_off_t per_conn = (curl_off_t)(((int64_t)ctx->speed_limit_kbps * 1024LL) / ctx->num_segs);
-            if (per_conn < 4096) per_conn = 4096;
-            curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE, per_conn);
-        }
-
-        CURLcode res = curl_easy_perform(c);
-        long http_code = 0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
-        curl_easy_cleanup(c);
-
-        /* Flush any remaining buffered bytes before checking completion / pause */
-        if (wa->wlen > 0) {
-            if (seg_flush_buffer(wa, 1) != 0) break;
-        }
-
-        if (slot->pause_req || slot->cancel_req || !g_running) break;
-
-        if (res == CURLE_OK && (http_code == 206 || http_code == 200) &&
-            (seg->start + seg->done) > seg->end) {
-            seg->finished = 1;
-            break;
-        }
-
-        if (attempt < DL_SEG_MAX_RETRIES && !ctx->abort_all) {
-            int backoff_ms = 500 * (1 << attempt);
-            log_warn("dl #%d seg %d retry %d/%d (curl=%d http=%ld)",
-                     slot->id, wa->seg_idx, attempt + 1, DL_SEG_MAX_RETRIES, (int)res, http_code);
-            usleep((useconds_t)(backoff_ms * 1000));
-        } else if (!ctx->abort_all) {
-            pthread_mutex_lock(&ctx->seg_mx);
-            if (!ctx->err[0]) {
-                snprintf(ctx->err, sizeof(ctx->err), "segment %d failed (HTTP %ld, %s)",
-                         wa->seg_idx, http_code, curl_easy_strerror(res));
+    while (!ctx->abort_all && !slot->pause_req && !slot->cancel_req &&
+           !__atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE) && g_running) {
+        int retiring_busy = 0;
+        int sidx = claim_or_steal_segment(ctx, wa->worker_idx, &retiring_busy);
+        if (sidx < 0) {
+            if (retiring_busy) {
+                usleep(50000);
+                continue;
             }
-            ctx->abort_all = 1;
-            pthread_mutex_unlock(&ctx->seg_mx);
+            break;
         }
+        wa->seg_idx = sidx;
+        dl_seg_t *seg = &ctx->segs[sidx];
+
+        for (int attempt = 0; attempt <= DL_SEG_MAX_RETRIES; attempt++) {
+            if (ctx->abort_all || slot->pause_req || slot->cancel_req ||
+                __atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE) || !g_running) {
+                break;
+            }
+
+            pthread_mutex_lock(&ctx->seg_mx);
+            int64_t cur_start = seg->start + seg->done;
+            int64_t cur_end   = seg->end;
+            seg->buffered     = 0;
+            pthread_mutex_unlock(&ctx->seg_mx);
+
+            if (cur_start > cur_end) {
+                pthread_mutex_lock(&ctx->seg_mx);
+                seg->finished = 1;
+                pthread_mutex_unlock(&ctx->seg_mx);
+                break;
+            }
+
+            wa->wlen           = 0;
+            wa->req_start      = cur_start;
+            wa->req_end        = cur_end;
+            wa->checked_http   = 0;
+            wa->bad_range_http = 0;
+            wa->hit_shrunk_end = 0;
+
+            char range_hdr[96];
+            snprintf(range_hdr, sizeof(range_hdr), "%lld-%lld", (long long)cur_start, (long long)cur_end);
+            curl_easy_setopt(c, CURLOPT_RANGE, range_hdr);
+            if (ctx->speed_limit_kbps > 0) {
+                int denom = __atomic_load_n(&ctx->target_conns, __ATOMIC_RELAXED);
+                if (denom < 1) denom = 1;
+                curl_off_t per_conn = (curl_off_t)(((int64_t)ctx->speed_limit_kbps * 1024LL) / denom);
+                if (per_conn < 4096) per_conn = 4096;
+                curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE, per_conn);
+            }
+
+            CURLcode res = curl_easy_perform(c);
+            long http_code = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
+
+            if (wa->wlen > 0) {
+                if (seg_flush_buffer(wa, 0) != 0) break;
+            }
+
+            if (slot->pause_req || slot->cancel_req || !g_running) break;
+
+            pthread_mutex_lock(&ctx->seg_mx);
+            int seg_complete = ((seg->start + seg->done) > seg->end);
+            if (seg_complete) seg->finished = 1;
+            pthread_mutex_unlock(&ctx->seg_mx);
+
+            if (seg_complete) break;
+            if (__atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE) || ctx->abort_all) break;
+
+            if (wa->bad_range_http > 0) http_code = wa->bad_range_http;
+
+            if (http_code == 429 || http_code == 503 || http_code == 509 ||
+                res == CURLE_COULDNT_CONNECT || res == CURLE_GOT_NOTHING) {
+                __atomic_add_fetch(&ctx->rate_limit_hits, 1, __ATOMIC_RELAXED);
+            }
+
+            if (attempt < DL_SEG_MAX_RETRIES && !ctx->abort_all &&
+                !__atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE)) {
+                int backoff_ms = (http_code == 429 || http_code == 503)
+                                 ? (1000 * (1 << attempt))
+                                 : (500 * (1 << attempt));
+                log_warn("dl #%d w%d seg %d retry %d/%d (curl=%d http=%ld)",
+                         slot->id, wa->worker_idx, sidx, attempt + 1, DL_SEG_MAX_RETRIES, (int)res, http_code);
+                for (int slp = 0; slp < backoff_ms && !ctx->abort_all && !slot->pause_req &&
+                                  !slot->cancel_req && !__atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE) &&
+                                  g_running; slp += 100) {
+                    usleep(100000);
+                }
+            } else if (!ctx->abort_all && !__atomic_load_n(&wa->retire, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_lock(&ctx->seg_mx);
+                if (!ctx->err[0]) {
+                    snprintf(ctx->err, sizeof(ctx->err), "segment %d failed (HTTP %ld, %s)",
+                             sidx, http_code, curl_easy_strerror(res));
+                }
+                ctx->abort_all = 1;
+                pthread_mutex_unlock(&ctx->seg_mx);
+            }
+        }
+
+        pthread_mutex_lock(&ctx->seg_mx);
+        if (seg->owner == wa->worker_idx) {
+            seg->owner    = -1;
+            seg->buffered = 0;
+            if ((seg->start + seg->done) > seg->end) seg->finished = 1;
+        }
+        pthread_mutex_unlock(&ctx->seg_mx);
+        wa->seg_idx = -1;
     }
 
+    curl_easy_cleanup(c);
+    wa->curl = NULL;
     free(wa->wbuf);
     wa->wbuf = NULL;
     pthread_mutex_lock(&g_dl_mx);
     slot->active_conns--;
     pthread_mutex_unlock(&g_dl_mx);
+    __atomic_store_n(&wa->exited, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
-/* ---- Single-stream fallback transfer ---- */
+static int spawn_seg_worker(seg_ctx_t *ctx, int idx) {
+    if (idx < 0 || idx >= DL_MAX_CONNS || ctx->launched[idx]) return 0;
+    memset(&ctx->workers[idx], 0, sizeof(ctx->workers[idx]));
+    ctx->workers[idx].ctx        = ctx;
+    ctx->workers[idx].worker_idx = idx;
+    ctx->workers[idx].seg_idx    = -1;
+    if (thread_spawn(&ctx->threads[idx], seg_worker_thread, &ctx->workers[idx]) == 0) {
+        ctx->launched[idx] = 1;
+        return 0;
+    }
+    return -1;
+}
+
+/* ---- Single-stream fallback transfer (with 1 MiB write buffering + fast TCP) ---- */
 
 typedef struct {
     dl_slot_t *slot;
     int        fd;
+    uint8_t   *wbuf;
+    size_t     wlen;
+    size_t     wcap;
     uint64_t   written;
     char       err[256];
 } single_ctx_t;
+
+static int single_flush(single_ctx_t *sc) {
+    if (sc->wlen == 0) return 0;
+    const uint8_t *wp = sc->wbuf;
+    size_t rem = sc->wlen;
+    while (rem > 0) {
+        ssize_t wr = write(sc->fd, wp, rem);
+        if (wr <= 0) {
+            snprintf(sc->err, sizeof(sc->err), "disk write failed: %s", strerror(errno));
+            sc->wlen = 0;
+            return -1;
+        }
+        wp  += wr;
+        rem -= (size_t)wr;
+    }
+    sc->written += sc->wlen;
+    sc->wlen = 0;
+    pthread_mutex_lock(&g_dl_mx);
+    sc->slot->bytes_done = sc->written;
+    pthread_mutex_unlock(&g_dl_mx);
+    return 0;
+}
 
 static size_t single_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     single_ctx_t *sc = (single_ctx_t *)userdata;
     if (sc->slot->pause_req || sc->slot->cancel_req || !g_running) return 0;
     size_t n = size * nmemb;
-    const uint8_t *wp = (const uint8_t *)ptr;
-    size_t rem = n;
-    while (rem > 0) {
-        ssize_t wr = write(sc->fd, wp, rem);
-        if (wr <= 0) {
-            snprintf(sc->err, sizeof(sc->err), "disk write failed: %s", strerror(errno));
-            return 0;
+    if (!sc->wbuf) {
+        const uint8_t *wp = (const uint8_t *)ptr;
+        size_t rem = n;
+        while (rem > 0) {
+            ssize_t wr = write(sc->fd, wp, rem);
+            if (wr <= 0) {
+                snprintf(sc->err, sizeof(sc->err), "disk write failed: %s", strerror(errno));
+                return 0;
+            }
+            wp  += wr;
+            rem -= (size_t)wr;
         }
-        wp  += wr;
-        rem -= (size_t)wr;
+        sc->written += n;
+        pthread_mutex_lock(&g_dl_mx);
+        sc->slot->bytes_done = sc->written;
+        pthread_mutex_unlock(&g_dl_mx);
+        return n;
     }
-    sc->written += n;
-    pthread_mutex_lock(&g_dl_mx);
-    sc->slot->bytes_done = sc->written;
-    pthread_mutex_unlock(&g_dl_mx);
+    size_t off = 0;
+    while (off < n) {
+        size_t space = sc->wcap - sc->wlen;
+        size_t chunk = (n - off) < space ? (n - off) : space;
+        memcpy(sc->wbuf + sc->wlen, ptr + off, chunk);
+        sc->wlen += chunk;
+        off += chunk;
+        if (sc->wlen >= sc->wcap) {
+            if (single_flush(sc) != 0) return 0;
+        }
+    }
     return n;
 }
 
@@ -870,18 +1158,36 @@ static void *job_worker_thread(void *arg) {
         goto finish_worker;
     }
 
-    /* Step 3: Start transfer (multi-connection segmented vs single-stream) */
-    int want_conns = s->req_connections > 0 ? s->req_connections : w->cfg.connections;
-    if (want_conns < 1) want_conns = 1;
-    if (want_conns > DL_MAX_SEGMENTS) want_conns = DL_MAX_SEGMENTS;
+    /* Step 3: Start transfer (multi-connection segmented + auto-scaling vs single-stream) */
+    int req_conns = (s->req_connections >= 0) ? s->req_connections : w->cfg.connections;
+    if (req_conns < 0) req_conns = 0;
+    if (req_conns > DL_MAX_CONNS) req_conns = DL_MAX_CONNS;
+
+    int size_cap = (s->bytes_total > 0) ? (int)(s->bytes_total / (256ULL * 1024ULL)) : 1;
+    if (size_cap < 1) size_cap = 1;
+    if (size_cap > DL_MAX_CONNS) size_cap = DL_MAX_CONNS;
+
+    int auto_mode  = (req_conns == 0 && size_cap > 8);
+    int init_conns = auto_mode ? 8 : (req_conns == 0 ? size_cap : (req_conns > size_cap ? size_cap : req_conns));
+    int max_conns  = auto_mode ? size_cap : init_conns;
 
     int use_segmented = (probe_ok && w->probe.accept_ranges &&
-                         s->bytes_total >= DL_MIN_SEG_BYTES && want_conns > 1);
+                         s->bytes_total >= DL_MIN_SEG_BYTES && (auto_mode || init_conns > 1));
 
-    set_job_status(s, DL_DOWNLOADING, use_segmented ? "Downloading (multi-connection)..." : "Downloading...");
-    log_info("dl #%d starting %s (%llu bytes, %s, conns=%d) -> %s",
+    pthread_mutex_lock(&g_dl_mx);
+    s->auto_mode    = use_segmented ? auto_mode : 0;
+    s->target_conns = use_segmented ? init_conns : 1;
+    pthread_mutex_unlock(&g_dl_mx);
+
+    set_job_status(s, DL_DOWNLOADING,
+                   use_segmented ? (auto_mode ? "Downloading (Auto-Scaling)..." : "Downloading (multi-connection)...")
+                                 : "Downloading...");
+    log_info("dl #%d starting %s (%llu bytes, %s, conns=%d%s) -> %s",
              s->id, s->filename, (unsigned long long)s->bytes_total,
-             use_segmented ? "segmented" : "single", use_segmented ? want_conns : 1, s->final_path);
+             use_segmented ? "segmented" : "single",
+             use_segmented ? init_conns : 1,
+             (use_segmented && auto_mode) ? " auto->64" : "",
+             s->final_path);
 
     monitor_arg_t mon = { .slot = s, .done = 0, .keep_awake = w->cfg.keep_awake };
     pthread_t mon_thr;
@@ -895,12 +1201,16 @@ static void *job_worker_thread(void *arg) {
             dl_rc = -1;
             str_copy(w->err, sizeof(w->err), "out of memory");
         } else {
-            ctx->slot = s;
+            ctx->slot             = s;
+            ctx->auto_mode        = auto_mode;
+            ctx->init_conns       = init_conns;
+            ctx->target_conns     = init_conns;
+            ctx->speed_limit_kbps = w->cfg.speed_limit_kbps;
             str_copy(ctx->url, sizeof(ctx->url), w->probe.final_url[0] ? w->probe.final_url : s->direct_url);
             str_copy(ctx->doh_url, sizeof(ctx->doh_url), w->cfg.doh_url);
-            ctx->speed_limit_kbps = w->cfg.speed_limit_kbps;
             pthread_mutex_init(&ctx->seg_mx, NULL);
             pthread_mutex_init(&ctx->dns_mx, NULL);
+            pthread_mutex_init(&ctx->meta_mx, NULL);
             ctx->last_meta_ms = now_ms();
 
             ctx->share = curl_share_init();
@@ -922,8 +1232,9 @@ static void *job_worker_thread(void *arg) {
                 s->bytes_done   = done_sum;
                 s->num_segments = ctx->num_segs;
                 pthread_mutex_unlock(&g_dl_mx);
-                log_info("dl #%d resuming segmented download (%llu / %llu bytes)",
-                         s->id, (unsigned long long)done_sum, (unsigned long long)s->bytes_total);
+                log_info("dl #%d resuming segmented download (%llu / %llu bytes, %d segs -> %d%s conns)",
+                         s->id, (unsigned long long)done_sum, (unsigned long long)s->bytes_total,
+                         ctx->num_segs, init_conns, auto_mode ? " auto" : "");
             }
 
             ctx->fd = open(s->part_path, O_RDWR | O_CREAT, 0666);
@@ -938,59 +1249,224 @@ static void *job_worker_thread(void *arg) {
                             log_warn("dl #%d ftruncate skipped (%s); writing directly", s->id, strerror(errno));
                         }
                     }
-                    ctx->num_segs = want_conns;
-                    int64_t chunk = (int64_t)(s->bytes_total / (uint64_t)want_conns);
-                    for (int i = 0; i < want_conns; i++) {
+                    ctx->num_segs = init_conns;
+                    int64_t chunk = (int64_t)(s->bytes_total / (uint64_t)init_conns);
+                    for (int i = 0; i < init_conns; i++) {
                         ctx->segs[i].start    = (int64_t)i * chunk;
-                        ctx->segs[i].end      = (i == want_conns - 1)
+                        ctx->segs[i].end      = (i == init_conns - 1)
                                                 ? (int64_t)s->bytes_total - 1
                                                 : ((int64_t)(i + 1) * chunk - 1);
                         ctx->segs[i].done     = 0;
+                        ctx->segs[i].buffered = 0;
+                        ctx->segs[i].owner    = -1;
                         ctx->segs[i].finished = 0;
                     }
                     pthread_mutex_lock(&g_dl_mx);
-                    s->num_segments = want_conns;
+                    s->num_segments = init_conns;
                     pthread_mutex_unlock(&g_dl_mx);
                     save_meta_file(s->meta_path, s->bytes_total, ctx->num_segs, ctx->segs);
                 }
 
-                pthread_t threads[DL_MAX_SEGMENTS];
-                seg_worker_arg_t *wargs = calloc(DL_MAX_SEGMENTS, sizeof(*wargs));
-                int launched[DL_MAX_SEGMENTS] = {0};
+                /* Spawn initial workers */
+                int cur_target = init_conns;
+                int high_water = 0;
+                for (int i = 0; i < cur_target; i++) {
+                    if (spawn_seg_worker(ctx, i) == 0) {
+                        if (i + 1 > high_water) high_water = i + 1;
+                    } else if (i == 0) {
+                        ctx->abort_all = 1;
+                        str_copy(ctx->err, sizeof(ctx->err), "failed to spawn download thread");
+                        break;
+                    } else {
+                        cur_target = i;
+                        break;
+                    }
+                }
+                __atomic_store_n(&ctx->target_conns, cur_target, __ATOMIC_RELAXED);
+                pthread_mutex_lock(&g_dl_mx);
+                s->target_conns = cur_target;
+                pthread_mutex_unlock(&g_dl_mx);
 
-                if (!wargs) {
-                    dl_rc = -1;
-                    str_copy(w->err, sizeof(w->err), "out of memory");
-                } else {
-                    for (int i = 0; i < ctx->num_segs; i++) {
-                        wargs[i].ctx     = ctx;
-                        wargs[i].seg_idx = i;
-                        if (thread_spawn(&threads[i], seg_worker_thread, &wargs[i]) == 0) {
-                            launched[i] = 1;
-                        } else {
-                            ctx->abort_all = 1;
-                            str_copy(ctx->err, sizeof(ctx->err), "failed to spawn download thread");
+                /* Adaptive auto-scaler coordinator loop (steps 8 -> 16 -> 24 -> 32 -> 48 -> 64) */
+                static const int k_steps[] = { 8, 16, 24, 32, 48, 64 };
+                const int k_nsteps = (int)(sizeof(k_steps) / sizeof(k_steps[0]));
+                int step_idx   = 0;
+                int best_conns = cur_target;
+                double best_bps = 0.0;
+                int locked     = (!auto_mode || ctx->speed_limit_kbps > 0 || max_conns <= cur_target);
+                int64_t win_ms = now_ms();
+                uint64_t win_bytes = s->bytes_done;
+                int win_rl     = 0;
+
+                for (;;) {
+                    usleep(50000);
+
+                    int alive = 0;
+                    for (int i = 0; i < high_water; i++) {
+                        if (ctx->launched[i] && !__atomic_load_n(&ctx->workers[i].exited, __ATOMIC_ACQUIRE)) {
+                            alive++;
                         }
                     }
-                    for (int i = 0; i < ctx->num_segs; i++) {
-                        if (launched[i]) pthread_join(threads[i], NULL);
-                    }
-                    free(wargs);
+                    if (alive == 0) break;
 
-                    save_meta_file(s->meta_path, s->bytes_total, ctx->num_segs, ctx->segs);
+                    if (locked || ctx->abort_all || s->pause_req || s->cancel_req || !g_running) {
+                        continue;
+                    }
 
-                    int all_done = 1;
+                    int64_t cur_ms = now_ms();
+                    int64_t dt_ms  = cur_ms - win_ms;
+                    if (dt_ms < DL_AUTO_WINDOW_MS) continue;
+
+                    pthread_mutex_lock(&g_dl_mx);
+                    uint64_t cur_bytes = s->bytes_done;
+                    pthread_mutex_unlock(&g_dl_mx);
+                    int cur_rl = __atomic_load_n(&ctx->rate_limit_hits, __ATOMIC_RELAXED);
+
+                    double window_bps = (cur_bytes >= win_bytes)
+                                        ? ((double)(cur_bytes - win_bytes) * 1000.0 / (double)dt_ms)
+                                        : 0.0;
+                    uint64_t rem_bytes = (s->bytes_total > cur_bytes) ? (s->bytes_total - cur_bytes) : 0;
+
+                    win_ms    = cur_ms;
+                    win_bytes = cur_bytes;
+
+                    if (cur_rl > win_rl) {
+                        /* Server pushed back (429/503/refused): revert to best clean step and lock */
+                        int safe_conns = best_conns;
+                        if (safe_conns >= cur_target && safe_conns > 4) safe_conns = safe_conns / 2;
+                        for (int i = safe_conns; i < high_water; i++) {
+                            __atomic_store_n(&ctx->workers[i].retire, 1, __ATOMIC_RELEASE);
+                        }
+                        cur_target = safe_conns;
+                        locked = 1;
+                        __atomic_store_n(&ctx->target_conns, cur_target, __ATOMIC_RELAXED);
+                        pthread_mutex_lock(&g_dl_mx);
+                        s->target_conns = cur_target;
+                        pthread_mutex_unlock(&g_dl_mx);
+                        log_info("dl #%d auto-scale: server pushback (%d hits) -> locking at %d conns",
+                                 s->id, cur_rl - win_rl, cur_target);
+                        win_rl = cur_rl;
+                        continue;
+                    }
+                    win_rl = cur_rl;
+
+                    if (best_bps <= 1.0) {
+                        /* First baseline window complete at 8 conns */
+                        best_bps   = window_bps;
+                        best_conns = cur_target;
+                        if (step_idx + 1 < k_nsteps && cur_target < max_conns && rem_bytes >= (16ULL * 1024 * 1024)) {
+                            step_idx++;
+                            int next_target = k_steps[step_idx];
+                            if (next_target > max_conns) next_target = max_conns;
+                            int spawned = cur_target;
+                            for (int i = cur_target; i < next_target; i++) {
+                                if (spawn_seg_worker(ctx, i) == 0) {
+                                    spawned = i + 1;
+                                    if (i + 1 > high_water) high_water = i + 1;
+                                } else {
+                                    locked = 1;
+                                    break;
+                                }
+                            }
+                            cur_target = spawned;
+                            __atomic_store_n(&ctx->target_conns, cur_target, __ATOMIC_RELAXED);
+                            pthread_mutex_lock(&g_dl_mx);
+                            s->target_conns = cur_target;
+                            pthread_mutex_unlock(&g_dl_mx);
+                            log_info("dl #%d auto-scale: baseline %.1f MB/s @ %d conns -> probing %d conns",
+                                     s->id, best_bps / 1048576.0, best_conns, cur_target);
+                        } else {
+                            locked = 1;
+                        }
+                    } else if (window_bps >= best_bps * 1.06) {
+                        /* Meaningful speedup (>= +6%): accept and try next step */
+                        best_bps   = window_bps;
+                        best_conns = cur_target;
+                        if (step_idx + 1 < k_nsteps && cur_target < max_conns && rem_bytes >= (16ULL * 1024 * 1024)) {
+                            step_idx++;
+                            int next_target = k_steps[step_idx];
+                            if (next_target > max_conns) next_target = max_conns;
+                            int spawned = cur_target;
+                            for (int i = cur_target; i < next_target; i++) {
+                                if (spawn_seg_worker(ctx, i) == 0) {
+                                    spawned = i + 1;
+                                    if (i + 1 > high_water) high_water = i + 1;
+                                } else {
+                                    locked = 1;
+                                    break;
+                                }
+                            }
+                            cur_target = spawned;
+                            __atomic_store_n(&ctx->target_conns, cur_target, __ATOMIC_RELAXED);
+                            pthread_mutex_lock(&g_dl_mx);
+                            s->target_conns = cur_target;
+                            pthread_mutex_unlock(&g_dl_mx);
+                            log_info("dl #%d auto-scale: gained %.1f MB/s @ %d conns -> probing %d conns",
+                                     s->id, best_bps / 1048576.0, best_conns, cur_target);
+                        } else {
+                            locked = 1;
+                            log_info("dl #%d auto-scale: locked at %d conns (%.1f MB/s)",
+                                     s->id, best_conns, best_bps / 1048576.0);
+                        }
+                    } else {
+                        /* Throughput plateaued (< +6% gain) or dropped: revert to optimal best_conns & lock */
+                        for (int i = best_conns; i < high_water; i++) {
+                            __atomic_store_n(&ctx->workers[i].retire, 1, __ATOMIC_RELEASE);
+                        }
+                        cur_target = best_conns;
+                        locked = 1;
+                        __atomic_store_n(&ctx->target_conns, cur_target, __ATOMIC_RELAXED);
+                        pthread_mutex_lock(&g_dl_mx);
+                        s->target_conns = cur_target;
+                        pthread_mutex_unlock(&g_dl_mx);
+                        log_info("dl #%d auto-scale: %.1f vs %.1f MB/s -> locking at optimal %d conns",
+                                 s->id, window_bps / 1048576.0, best_bps / 1048576.0, best_conns);
+                    }
+                }
+
+                for (int i = 0; i < high_water; i++) {
+                    if (ctx->launched[i]) {
+                        pthread_join(ctx->threads[i], NULL);
+                        ctx->launched[i] = 0;
+                    }
+                }
+
+                /* Safety sweep: if a retiring worker released a segment right as active workers exited */
+                if (!ctx->abort_all && !s->pause_req && !s->cancel_req && g_running) {
+                    int unfin = 0;
                     for (int i = 0; i < ctx->num_segs; i++) {
-                        if (!ctx->segs[i].finished) { all_done = 0; break; }
+                        if (!ctx->segs[i].finished) {
+                            ctx->segs[i].owner = -1;
+                            unfin++;
+                        }
                     }
-                    if (!all_done && !s->pause_req && !s->cancel_req && g_running) {
-                        dl_rc = -1;
-                        str_copy(w->err, sizeof(w->err), ctx->err[0] ? ctx->err : "download incomplete");
+                    if (unfin > 0) {
+                        int clean_n = unfin < best_conns ? unfin : best_conns;
+                        if (clean_n < 1) clean_n = 1;
+                        for (int i = 0; i < clean_n; i++) spawn_seg_worker(ctx, i);
+                        for (int i = 0; i < clean_n; i++) {
+                            if (ctx->launched[i]) {
+                                pthread_join(ctx->threads[i], NULL);
+                                ctx->launched[i] = 0;
+                            }
+                        }
                     }
+                }
+
+                save_meta_file(s->meta_path, s->bytes_total, ctx->num_segs, ctx->segs);
+
+                int all_done = 1;
+                for (int i = 0; i < ctx->num_segs; i++) {
+                    if (!ctx->segs[i].finished) { all_done = 0; break; }
+                }
+                if (!all_done && !s->pause_req && !s->cancel_req && g_running) {
+                    dl_rc = -1;
+                    str_copy(w->err, sizeof(w->err), ctx->err[0] ? ctx->err : "download incomplete");
                 }
                 close(ctx->fd);
             }
             if (ctx->share) curl_share_cleanup(ctx->share);
+            pthread_mutex_destroy(&ctx->meta_mx);
             pthread_mutex_destroy(&ctx->dns_mx);
             pthread_mutex_destroy(&ctx->seg_mx);
             free(ctx);
@@ -1014,9 +1490,13 @@ static void *job_worker_thread(void *arg) {
             sc.slot    = s;
             sc.fd      = fd;
             sc.written = resume_from;
+            sc.wcap    = DL_SINGLE_BUF_SZ;
+            sc.wbuf    = malloc(sc.wcap);
 
             pthread_mutex_lock(&g_dl_mx);
             s->active_conns = 1;
+            s->target_conns = 1;
+            s->auto_mode    = 0;
             s->num_segments = 1;
             s->bytes_done   = resume_from;
             pthread_mutex_unlock(&g_dl_mx);
@@ -1028,6 +1508,7 @@ static void *job_worker_thread(void *arg) {
             } else {
                 const char *dl_url = (probe_ok && w->probe.final_url[0]) ? w->probe.final_url : s->direct_url;
                 http_apply_common(c, dl_url, w->cfg.doh_url);
+                http_enable_fast_tcp(c);
                 if (resume_from > 0) curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume_from);
                 curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, single_write_cb);
                 curl_easy_setopt(c, CURLOPT_WRITEDATA, &sc);
@@ -1036,6 +1517,7 @@ static void *job_worker_thread(void *arg) {
                 curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
                 curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
                 curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+                curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 524288L);
                 if (w->cfg.speed_limit_kbps > 0) {
                     curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE,
                                      (curl_off_t)((int64_t)w->cfg.speed_limit_kbps * 1024LL));
@@ -1046,7 +1528,10 @@ static void *job_worker_thread(void *arg) {
                 curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
                 curl_easy_cleanup(c);
 
-                if (!s->pause_req && !s->cancel_req && g_running) {
+                if (sc.wlen > 0 && single_flush(&sc) != 0) {
+                    dl_rc = -1;
+                    str_copy(w->err, sizeof(w->err), sc.err);
+                } else if (!s->pause_req && !s->cancel_req && g_running) {
                     if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
                         dl_rc = -1;
                         if (sc.err[0]) str_copy(w->err, sizeof(w->err), sc.err);
@@ -1055,6 +1540,7 @@ static void *job_worker_thread(void *arg) {
                     }
                 }
             }
+            free(sc.wbuf);
             close(fd);
             pthread_mutex_lock(&g_dl_mx);
             s->active_conns = 0;
@@ -1262,7 +1748,11 @@ static void init_slot_opts(dl_slot_t *s, const dl_add_opts_t *opts, const app_co
     s->delete_after_extract = (opts && opts->delete_after_extract >= 0) ? opts->delete_after_extract : cfg->delete_after_extract;
     s->extract_subfolder    = (opts && opts->extract_subfolder >= 0) ? opts->extract_subfolder : cfg->extract_subfolder;
     s->bypass_rd            = (opts && opts->bypass_rd) ? 1 : 0;
-    s->req_connections      = (opts && opts->connections > 0) ? opts->connections : cfg->connections;
+    if (opts && opts->connections >= 0) {
+        s->req_connections = opts->connections > DL_MAX_CONNS ? DL_MAX_CONNS : opts->connections;
+    } else {
+        s->req_connections = -1; /* follow global config (re-read on resume!) */
+    }
     if (opts && opts->filename[0]) sanitize_filename(opts->filename, s->filename, sizeof(s->filename));
     if (opts && opts->password[0]) str_copy(s->password, sizeof(s->password), opts->password);
 }
@@ -1546,6 +2036,8 @@ static void fill_snapshot(const dl_slot_t *s, dl_job_snapshot_t *out) {
     out->speed_bps            = s->speed_bps;
     out->eta_sec              = s->eta_sec;
     out->active_conns         = s->active_conns;
+    out->target_conns         = s->target_conns;
+    out->auto_mode            = s->auto_mode;
     out->num_segments         = s->num_segments;
     out->is_archive           = s->is_archive;
     out->auto_extract         = s->auto_extract;
@@ -1606,11 +2098,12 @@ int downloader_queue_json(char **out_json) {
         sb_append(&sb, ",\"final_path\":");
         sb_append_json_str(&sb, s->final_path);
         sb_appendf(&sb, ",\"bytes_done\":%llu,\"bytes_total\":%llu,\"speed_bps\":%.0f,"
-                        "\"eta_sec\":%d,\"active_conns\":%d,\"num_segments\":%d,"
+                        "\"eta_sec\":%d,\"active_conns\":%d,\"target_conns\":%d,\"auto_mode\":%s,\"num_segments\":%d,"
                         "\"is_archive\":%s,\"auto_extract\":%s,\"extract_job_id\":%d,"
                         "\"created_at\":%lld,\"finished_at\":%lld,\"status_detail\":",
                    (unsigned long long)s->bytes_done, (unsigned long long)s->bytes_total,
-                   s->speed_bps, s->eta_sec, s->active_conns, s->num_segments,
+                   s->speed_bps, s->eta_sec, s->active_conns, s->target_conns,
+                   s->auto_mode ? "true" : "false", s->num_segments,
                    s->is_archive ? "true" : "false", s->auto_extract ? "true" : "false",
                    s->extract_job_id, (long long)s->created_at, (long long)s->finished_at);
         sb_append_json_str(&sb, s->status_detail);
