@@ -17,7 +17,7 @@ int main(void) {
     config_init(tmp, "/data");
     app_config_t cfg;
     config_get(&cfg);
-    assert(cfg.connections == 8);
+    assert(cfg.connections == 24);
     assert(cfg.auto_extract == 1);
     assert(strcmp(cfg.default_path, "/data/downloads") == 0);
 
@@ -29,7 +29,7 @@ int main(void) {
 
     config_get(&cfg);
     assert(strcmp(cfg.rd_api_key, "MY_SECRET_TOKEN_98765") == 0);
-    assert(cfg.connections == 16);     /* clamped */
+    assert(cfg.connections == 32);     /* clamped */
     assert(cfg.max_concurrent == 3);   /* clamped */
     assert(cfg.delete_after_extract == 1);
     assert(cfg.num_passwords == 2);

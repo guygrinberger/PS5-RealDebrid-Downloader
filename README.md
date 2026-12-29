@@ -86,7 +86,7 @@
 - **Real-Debrid Cloud Browser**: Browse, search, download to PS5, or delete items from both **My RD Downloads** and **My RD Torrents** right inside the web UI.
 
 ### 2. Blazing-Fast Multi-Connection Downloader
-- **Segmented HTTP Range Engine (1–16 Parallel Connections)**: Splits downloads into parallel byte ranges written concurrently via thread-safe `pwrite()` — saturating PS5 Gigabit Ethernet / Wi-Fi 6!
+- **Segmented HTTP Range Engine (1–32 Parallel Connections)**: Splits downloads into parallel byte ranges written concurrently via thread-safe `pwrite()` with 2–4 MiB write batching and 512 KiB socket buffers — saturating PS5 Gigabit Ethernet / Wi-Fi 6!
 - **True Pause & Resume**: Persists per-segment byte progress to `.rdmeta` alongside `.rdpart` so paused or interrupted transfers resume cleanly without re-downloading completed chunks.
 - **Automatic Retry & Single-Stream Fallback**: Automatically retries transient CDN drops with exponential backoff and falls back cleanly when a server does not advertise `Accept-Ranges: bytes`.
 - **Queue & Bandwidth Controls**: Configurable concurrent downloads (`1–3`), global speed limit (`KB/s`), pause/resume/retry/cancel per job or all at once, smoothed live speed (`MB/s` + `Mbps`), ETA, and file collision policy (`Auto-Rename`, `Overwrite`, `Skip`).
@@ -162,7 +162,7 @@ Open http://<PS5-IP>:8190 in your browser
 flowchart LR
     Browser["Phone / PC Browser\nhttp://&lt;PS5-IP&gt;:8190"] <-->|"HTTP + JSON\n(X-RD-PS5 CSRF guard)"| Web["Embedded Web Server\nsrc/web.c (auto IP re-bind)"]
     Web <--> RD["Real-Debrid API v1.0\nsrc/realdebrid.c"]
-    Web <--> DL["Multi-Conn Downloader\nsrc/downloader.c\n(1–16 Range threads + pwrite)"]
+    Web <--> DL["Multi-Conn Downloader\nsrc/downloader.c\n(1–32 Range threads + 4 MiB pwrite)"]
     Web <--> EXT["Archive Extractor\nsrc/extractor.c\n(libarchive: ZIP/RAR5/7Z/TAR/XZ/ZST)"]
     Web <--> FS["Sony Storage Manager\nsrc/storage.c\n(/data · /mnt/ext* · /mnt/usb*)"]
 

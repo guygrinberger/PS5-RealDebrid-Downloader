@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DL_MAX_SEGMENTS 16
+#define DL_MAX_SEGMENTS 32
 
 typedef enum {
     DL_QUEUED = 0,

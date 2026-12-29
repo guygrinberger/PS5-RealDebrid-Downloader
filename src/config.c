@@ -32,7 +32,7 @@ static collision_mode_t collision_from_str(const char *s) {
 
 static void clamp_config(app_config_t *c) {
     if (c->connections < 1) c->connections = 1;
-    if (c->connections > 16) c->connections = 16;
+    if (c->connections > 32) c->connections = 32;
     if (c->max_concurrent < 1) c->max_concurrent = 1;
     if (c->max_concurrent > 3) c->max_concurrent = 3;
     if (c->speed_limit_kbps < 0) c->speed_limit_kbps = 0;
@@ -52,7 +52,7 @@ void config_defaults(app_config_t *cfg, const char *default_root) {
     snprintf(cfg->default_path, sizeof(cfg->default_path), "%s/downloads", root);
     str_copy(cfg->doh_url, sizeof(cfg->doh_url), APP_DEFAULT_DOH);
     str_copy(cfg->theme, sizeof(cfg->theme), "ps5-cobalt");
-    cfg->connections          = 8;
+    cfg->connections          = 24;
     cfg->max_concurrent       = 2;
     cfg->speed_limit_kbps     = 0;
     cfg->auto_extract         = 1;

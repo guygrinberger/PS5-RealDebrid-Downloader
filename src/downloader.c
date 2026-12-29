@@ -24,7 +24,8 @@
 #define DL_MAX_JOBS         128
 #define DL_MAX_HISTORY      120
 #define DL_MIN_SEG_BYTES    (1024ULL * 1024ULL) /* >= 1 MiB eligible for multi-connection */
-#define DL_SEG_BUF_BYTES    (1024 * 1024)       /* 1 MiB pwrite batching: avoids ~8 MB/s PS5 nullfs cap */
+#define DL_SEG_BUF_FAST     (4 * 1024 * 1024)   /* 4 MiB pwrite batching (<= 16 conns) */
+#define DL_SEG_BUF_MANY     (2 * 1024 * 1024)   /* 2 MiB pwrite batching (17..32 conns) */
 #define DL_SEG_MAX_RETRIES  4
 #define DL_RD_POLL_MAX_SEC  600
 
@@ -393,12 +394,12 @@ static void *seg_worker_thread(void *arg) {
     dl_slot_t *slot = ctx->slot;
     dl_seg_t *seg = &ctx->segs[wa->seg_idx];
 
-    wa->wcap = DL_SEG_BUF_BYTES;
+    wa->wcap = (ctx->num_segs <= 16) ? DL_SEG_BUF_FAST : DL_SEG_BUF_MANY;
     wa->wbuf = malloc(wa->wcap);
     wa->wlen = 0;
     if (!wa->wbuf) {
-        /* Fallback to smaller 64 KiB buffer if memory is tight */
-        wa->wcap = 64 * 1024;
+        /* Fallback to smaller 256 KiB buffer if memory is tight */
+        wa->wcap = 256 * 1024;
         wa->wbuf = malloc(wa->wcap);
     }
     if (!wa->wbuf) {
@@ -444,7 +445,7 @@ static void *seg_worker_thread(void *arg) {
         curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
+        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 524288L);
         if (ctx->speed_limit_kbps > 0) {
             curl_off_t per_conn = (curl_off_t)(((int64_t)ctx->speed_limit_kbps * 1024LL) / ctx->num_segs);
             if (per_conn < 4096) per_conn = 4096;
