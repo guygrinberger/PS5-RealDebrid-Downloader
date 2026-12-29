@@ -7,7 +7,7 @@
 
 SDK         ?= $(PS5_PAYLOAD_SDK)
 PS5_CC      := $(SDK)/bin/prospero-clang
-PS5_CFLAGS  := -std=gnu11 -target x86_64-sie-ps5 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Ibuild
+PS5_CFLAGS  := -std=gnu11 -target x86_64-sie-ps5 -O2 -Wall -Wextra -Wno-unused-parameter -Wframe-larger-than=8192 -Isrc -Ibuild
 PS5_INC     := -I$(SDK)/target/include
 PS5_LIBS    := $(SDK)/target/lib/libcurl.a \
                $(SDK)/target/lib/libarchive.a \
@@ -22,6 +22,7 @@ PS5_LIBS    := $(SDK)/target/lib/libcurl.a \
 
 HOSTCC      ?= $(shell command -v clang 2>/dev/null || echo gcc)
 HOSTCFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Isrc -Ibuild
+HOSTFRAME   := -Wframe-larger-than=8192
 ASANFLAGS   := -fsanitize=address,undefined
 HOST_LIBS   := $(shell pkg-config --libs libcurl libarchive 2>/dev/null || echo "-lcurl -larchive") -lpthread -lm
 PYTHON      ?= python3
@@ -51,7 +52,7 @@ $(ELF): $(ALL_SRCS) $(HEADERS)
 host: $(HOST_BIN)
 $(HOST_BIN): $(ALL_SRCS) $(HEADERS)
 	@mkdir -p build
-	$(HOSTCC) $(HOSTCFLAGS) -o $@ $(ALL_SRCS) $(HOST_LIBS)
+	$(HOSTCC) $(HOSTCFLAGS) $(HOSTFRAME) -o $@ $(ALL_SRCS) $(HOST_LIBS)
 
 # ---- Host ASan/UBSan test suite ----
 T := build/tests

@@ -40,11 +40,14 @@ test -x "$SDK/bin/prospero-clang" || { echo "PS5 Payload SDK did not install to 
 export PATH="$SDK/bin:$PATH"
 mkdir -p "$SDK/target/include" "$SDK/target/lib"
 
-echo "== [2/8] mbedTLS $MBEDTLS_VERSION"
+echo "== [2/8] mbedTLS $MBEDTLS_VERSION (with pthread thread-safety enabled)"
 wget -q -O mbedtls.tar.gz "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v$MBEDTLS_VERSION.tar.gz"
 tar xf mbedtls.tar.gz
 (
   cd "mbedtls-$MBEDTLS_VERSION"
+  # CRITICAL on PS5: enable pthread locking for multi-connection HTTPS + DoH!
+  python3 scripts/config.py set MBEDTLS_THREADING_C
+  python3 scripts/config.py set MBEDTLS_THREADING_PTHREAD
   make CC=prospero-clang AR=prospero-ar RANLIB=prospero-ranlib CFLAGS="-Os" lib -j"$JOBS" > /dev/null
   cp -R include/mbedtls include/psa "$SDK/target/include/"
   cp library/lib{mbedtls,mbedx509,mbedcrypto}.a "$SDK/target/lib/"

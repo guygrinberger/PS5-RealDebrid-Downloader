@@ -24,13 +24,14 @@
 #define DL_MAX_JOBS         128
 #define DL_MAX_HISTORY      120
 #define DL_MIN_SEG_BYTES    (1024ULL * 1024ULL) /* >= 1 MiB eligible for multi-connection */
+#define DL_SEG_BUF_BYTES    (1024 * 1024)       /* 1 MiB pwrite batching: avoids ~8 MB/s PS5 nullfs cap */
 #define DL_SEG_MAX_RETRIES  4
 #define DL_RD_POLL_MAX_SEC  600
 
 typedef struct {
     int64_t start;
     int64_t end;        /* inclusive */
-    int64_t done;       /* bytes written relative to start */
+    int64_t done;       /* bytes persisted relative to start */
     int     finished;
 } dl_seg_t;
 
@@ -249,7 +250,6 @@ static int choose_final_path(const char *dest_dir, const char *filename,
     if (mode == COLLISION_OVERWRITE) return 0;
     if (mode == COLLISION_SKIP) { *skipped = 1; return 0; }
 
-    /* COLLISION_RENAME: split into stem + ext */
     char stem[256], ext[64];
     str_copy(stem, sizeof(stem), filename);
     ext[0] = '\0';
@@ -265,44 +265,53 @@ static int choose_final_path(const char *dest_dir, const char *filename,
     return -1;
 }
 
-/* ---- Multi-connection segmented transfer ---- */
+/* ---- Multi-connection segmented transfer with 1 MiB write buffering + shared DNS cache ---- */
 
 typedef struct {
-    dl_slot_t *slot;
-    int        fd;
-    char       url[2048];
-    char       doh_url[256];
-    int        speed_limit_kbps;
-    int        num_segs;
-    dl_seg_t   segs[DL_MAX_SEGMENTS];
+    dl_slot_t      *slot;
+    int             fd;
+    char            url[2048];
+    char            doh_url[256];
+    int             speed_limit_kbps;
+    int             num_segs;
+    dl_seg_t        segs[DL_MAX_SEGMENTS];
     pthread_mutex_t seg_mx;
+    pthread_mutex_t dns_mx;
+    CURLSH         *share;
     volatile int    abort_all;
-    char       err[256];
-    int64_t    last_meta_ms;
+    char            err[256];
+    int64_t         last_meta_ms;
 } seg_ctx_t;
 
 typedef struct {
     seg_ctx_t *ctx;
     int        seg_idx;
+    uint8_t   *wbuf;
+    size_t     wlen;
+    size_t     wcap;
 } seg_worker_arg_t;
 
-static size_t seg_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    seg_worker_arg_t *wa = (seg_worker_arg_t *)userdata;
-    seg_ctx_t *ctx = wa->ctx;
+static void curl_share_lock_cb(CURL *handle, curl_lock_data data, curl_lock_access access, void *userptr) {
+    (void)handle; (void)data; (void)access;
+    seg_ctx_t *ctx = (seg_ctx_t *)userptr;
+    pthread_mutex_lock(&ctx->dns_mx);
+}
+
+static void curl_share_unlock_cb(CURL *handle, curl_lock_data data, void *userptr) {
+    (void)handle; (void)data;
+    seg_ctx_t *ctx = (seg_ctx_t *)userptr;
+    pthread_mutex_unlock(&ctx->dns_mx);
+}
+
+static int seg_flush_buffer(seg_worker_arg_t *wa, int force_meta) {
+    if (wa->wlen == 0) return 0;
+    seg_ctx_t *ctx  = wa->ctx;
     dl_slot_t *slot = ctx->slot;
-    size_t n = size * nmemb;
-
-    if (ctx->abort_all || slot->pause_req || slot->cancel_req || !g_running) return 0;
-    if (n == 0) return 0;
-
-    dl_seg_t *seg = &ctx->segs[wa->seg_idx];
-    int64_t remain = (seg->end - seg->start + 1) - seg->done;
-    if (remain <= 0) return 0;
-    size_t to_write = (size_t)((int64_t)n > remain ? remain : (int64_t)n);
+    dl_seg_t  *seg  = &ctx->segs[wa->seg_idx];
 
     int64_t off = seg->start + seg->done;
-    const uint8_t *wp = (const uint8_t *)ptr;
-    size_t rem = to_write;
+    const uint8_t *wp = wa->wbuf;
+    size_t rem = wa->wlen;
     while (rem > 0) {
         ssize_t wr = pwrite(ctx->fd, wp, rem, (off_t)off);
         if (wr <= 0) {
@@ -310,19 +319,22 @@ static size_t seg_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
             snprintf(ctx->err, sizeof(ctx->err), "disk write failed: %s", strerror(errno));
             ctx->abort_all = 1;
             pthread_mutex_unlock(&ctx->seg_mx);
-            return 0;
+            return -1;
         }
         wp  += wr;
         off += wr;
         rem -= (size_t)wr;
     }
 
+    size_t flushed = wa->wlen;
+    wa->wlen = 0;
+
     pthread_mutex_lock(&ctx->seg_mx);
-    seg->done += (int64_t)to_write;
+    seg->done += (int64_t)flushed;
     uint64_t total_done = 0;
     for (int i = 0; i < ctx->num_segs; i++) total_done += (uint64_t)ctx->segs[i].done;
     int64_t now = now_ms();
-    int save_now = (now - ctx->last_meta_ms >= 2000);
+    int save_now = force_meta || (now - ctx->last_meta_ms >= 2000);
     if (save_now) ctx->last_meta_ms = now;
     dl_seg_t snap[DL_MAX_SEGMENTS];
     if (save_now) memcpy(snap, ctx->segs, sizeof(snap));
@@ -334,6 +346,34 @@ static size_t seg_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
 
     if (save_now) {
         save_meta_file(slot->meta_path, slot->bytes_total, ctx->num_segs, snap);
+    }
+    return 0;
+}
+
+static size_t seg_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    seg_worker_arg_t *wa = (seg_worker_arg_t *)userdata;
+    seg_ctx_t *ctx = wa->ctx;
+    dl_slot_t *slot = ctx->slot;
+    size_t n = size * nmemb;
+
+    if (ctx->abort_all || slot->pause_req || slot->cancel_req || !g_running) return 0;
+    if (n == 0) return 0;
+
+    dl_seg_t *seg = &ctx->segs[wa->seg_idx];
+    int64_t remain = (seg->end - seg->start + 1) - (seg->done + (int64_t)wa->wlen);
+    if (remain <= 0) return 0;
+    size_t to_take = (size_t)((int64_t)n > remain ? remain : (int64_t)n);
+
+    size_t off = 0;
+    while (off < to_take) {
+        size_t space = wa->wcap - wa->wlen;
+        size_t chunk = (to_take - off) < space ? (to_take - off) : space;
+        memcpy(wa->wbuf + wa->wlen, ptr + off, chunk);
+        wa->wlen += chunk;
+        off += chunk;
+        if (wa->wlen >= wa->wcap) {
+            if (seg_flush_buffer(wa, 0) != 0) return 0;
+        }
     }
     return n;
 }
@@ -353,18 +393,32 @@ static void *seg_worker_thread(void *arg) {
     dl_slot_t *slot = ctx->slot;
     dl_seg_t *seg = &ctx->segs[wa->seg_idx];
 
+    wa->wcap = DL_SEG_BUF_BYTES;
+    wa->wbuf = malloc(wa->wcap);
+    wa->wlen = 0;
+    if (!wa->wbuf) {
+        /* Fallback to smaller 64 KiB buffer if memory is tight */
+        wa->wcap = 64 * 1024;
+        wa->wbuf = malloc(wa->wcap);
+    }
+    if (!wa->wbuf) {
+        pthread_mutex_lock(&ctx->seg_mx);
+        str_copy(ctx->err, sizeof(ctx->err), "out of memory allocating write buffer");
+        ctx->abort_all = 1;
+        pthread_mutex_unlock(&ctx->seg_mx);
+        return NULL;
+    }
+
     pthread_mutex_lock(&g_dl_mx);
     slot->active_conns++;
     pthread_mutex_unlock(&g_dl_mx);
 
-    int ok = 0;
     for (int attempt = 0; attempt <= DL_SEG_MAX_RETRIES; attempt++) {
         if (ctx->abort_all || slot->pause_req || slot->cancel_req || !g_running) break;
 
         int64_t cur_start = seg->start + seg->done;
         if (cur_start > seg->end) {
             seg->finished = 1;
-            ok = 1;
             break;
         }
 
@@ -381,6 +435,7 @@ static void *seg_worker_thread(void *arg) {
         snprintf(range_hdr, sizeof(range_hdr), "%lld-%lld", (long long)cur_start, (long long)seg->end);
 
         http_apply_common(c, ctx->url, ctx->doh_url);
+        if (ctx->share) curl_easy_setopt(c, CURLOPT_SHARE, ctx->share);
         curl_easy_setopt(c, CURLOPT_RANGE, range_hdr);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, seg_write_cb);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, wa);
@@ -401,12 +456,16 @@ static void *seg_worker_thread(void *arg) {
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
         curl_easy_cleanup(c);
 
+        /* Flush any remaining buffered bytes before checking completion / pause */
+        if (wa->wlen > 0) {
+            if (seg_flush_buffer(wa, 1) != 0) break;
+        }
+
         if (slot->pause_req || slot->cancel_req || !g_running) break;
 
         if (res == CURLE_OK && (http_code == 206 || http_code == 200) &&
             (seg->start + seg->done) > seg->end) {
             seg->finished = 1;
-            ok = 1;
             break;
         }
 
@@ -426,10 +485,11 @@ static void *seg_worker_thread(void *arg) {
         }
     }
 
+    free(wa->wbuf);
+    wa->wbuf = NULL;
     pthread_mutex_lock(&g_dl_mx);
     slot->active_conns--;
     pthread_mutex_unlock(&g_dl_mx);
-    (void)ok;
     return NULL;
 }
 
@@ -523,7 +583,7 @@ static void *monitor_thread(void *arg) {
     return NULL;
 }
 
-/* ---- Main per-job execution ---- */
+/* ---- Main per-job execution (strictly heap-allocated state to stay tiny on PS5 stack) ---- */
 
 static void set_job_status(dl_slot_t *s, dl_state_t st, const char *detail) {
     pthread_mutex_lock(&g_dl_mx);
@@ -553,6 +613,7 @@ static int resolve_magnet_or_torrent(dl_slot_t *s, const app_config_t *cfg, char
         str_copy(tid, sizeof(tid), s->rd_torrent_id);
     } else {
         set_job_status(s, DL_RESOLVING, "Adding magnet to Real-Debrid...");
+        log_info("dl #%d adding magnet to Real-Debrid", s->id);
         if (rd_add_magnet(cfg->rd_api_key, cfg->doh_url, s->input_url, tid, sizeof(tid), err, err_cap) != 0) {
             return -1;
         }
@@ -561,89 +622,119 @@ static int resolve_magnet_or_torrent(dl_slot_t *s, const app_config_t *cfg, char
         pthread_mutex_unlock(&g_dl_mx);
     }
 
+    rd_torrent_t *info = calloc(1, sizeof(*info));
+    if (!info) { str_copy(err, err_cap, "out of memory"); return -1; }
+
     int selected = 0;
     int64_t deadline = now_sec() + DL_RD_POLL_MAX_SEC;
-    rd_torrent_t info;
+    int rc = -1;
 
     while (now_sec() < deadline) {
-        if (s->cancel_req || s->pause_req || !g_running) return -2;
-        if (rd_torrent_info(cfg->rd_api_key, cfg->doh_url, tid, &info, err, err_cap) != 0) {
-            return -1;
+        if (s->cancel_req || s->pause_req || !g_running) { rc = -2; break; }
+        if (rd_torrent_info(cfg->rd_api_key, cfg->doh_url, tid, info, err, err_cap) != 0) {
+            rc = -1;
+            break;
         }
         pthread_mutex_lock(&g_dl_mx);
-        if (info.filename[0] && !s->filename[0]) {
-            sanitize_filename(info.filename, s->filename, sizeof(s->filename));
+        if (info->filename[0] && !s->filename[0]) {
+            sanitize_filename(info->filename, s->filename, sizeof(s->filename));
         }
         pthread_mutex_unlock(&g_dl_mx);
 
-        if (strcmp(info.status, "waiting_files_selection") == 0 && !selected) {
+        if (strcmp(info->status, "waiting_files_selection") == 0 && !selected) {
             set_job_status(s, DL_RESOLVING, "Selecting torrent files in Real-Debrid...");
             if (rd_select_files(cfg->rd_api_key, cfg->doh_url, tid, "all", err, err_cap) != 0) {
-                return -1;
+                rc = -1;
+                break;
             }
             selected = 1;
             usleep(600000);
             continue;
         }
-        if (strcmp(info.status, "downloaded") == 0 && info.num_links > 0) {
-            /* First link uses this job; additional links spawn sibling jobs */
+        if (strcmp(info->status, "downloaded") == 0 && info->num_links > 0) {
             pthread_mutex_lock(&g_dl_mx);
-            str_copy(s->input_url, sizeof(s->input_url), info.links[0]);
+            str_copy(s->input_url, sizeof(s->input_url), info->links[0]);
             s->rd_torrent_id[0] = '\0';
             pthread_mutex_unlock(&g_dl_mx);
 
-            if (info.num_links > 1) {
-                dl_add_opts_t sub;
-                memset(&sub, 0, sizeof(sub));
-                sub.auto_extract         = s->auto_extract;
-                sub.delete_after_extract = s->delete_after_extract;
-                sub.extract_subfolder    = s->extract_subfolder;
-                sub.connections          = s->req_connections;
-                str_copy(sub.dest_dir, sizeof(sub.dest_dir), s->dest_dir);
-                str_copy(sub.password, sizeof(sub.password), s->password);
-                for (int i = 1; i < info.num_links; i++) {
-                    char sub_err[128];
-                    downloader_add_url(info.links[i], &sub, sub_err, sizeof(sub_err));
+            if (info->num_links > 1) {
+                dl_add_opts_t *sub = calloc(1, sizeof(*sub));
+                if (sub) {
+                    sub->auto_extract         = s->auto_extract;
+                    sub->delete_after_extract = s->delete_after_extract;
+                    sub->extract_subfolder    = s->extract_subfolder;
+                    sub->connections          = s->req_connections;
+                    str_copy(sub->dest_dir, sizeof(sub->dest_dir), s->dest_dir);
+                    str_copy(sub->password, sizeof(sub->password), s->password);
+                    for (int i = 1; i < info->num_links; i++) {
+                        char sub_err[128];
+                        downloader_add_url(info->links[i], sub, sub_err, sizeof(sub_err));
+                    }
+                    free(sub);
                 }
             }
-            return 0;
+            rc = 0;
+            break;
         }
-        if (strcmp(info.status, "magnet_error") == 0 ||
-            strcmp(info.status, "error") == 0 ||
-            strcmp(info.status, "virus") == 0 ||
-            strcmp(info.status, "dead") == 0) {
-            snprintf(err, err_cap, "Real-Debrid torrent status: %s", info.status);
-            return -1;
+        if (strcmp(info->status, "magnet_error") == 0 ||
+            strcmp(info->status, "error") == 0 ||
+            strcmp(info->status, "virus") == 0 ||
+            strcmp(info->status, "dead") == 0) {
+            snprintf(err, err_cap, "Real-Debrid torrent status: %s", info->status);
+            rc = -1;
+            break;
         }
         char detail[128];
-        snprintf(detail, sizeof(detail), "Real-Debrid cloud: %s (%.0f%%)", info.status, info.progress);
+        snprintf(detail, sizeof(detail), "Real-Debrid cloud: %s (%.0f%%)", info->status, info->progress);
         set_job_status(s, DL_RESOLVING, detail);
         sleep(2);
     }
 
-    str_copy(err, err_cap, "timed out waiting for Real-Debrid cloud torrent");
-    return -1;
+    if (rc == -1 && !err[0]) {
+        str_copy(err, err_cap, "timed out waiting for Real-Debrid cloud torrent");
+    }
+    free(info);
+    return rc;
 }
+
+typedef struct {
+    app_config_t  cfg;
+    rd_download_t rd;
+    http_probe_t  probe;
+    char          valid_dir[STORAGE_PATH_MAX];
+    char          final_path[1024];
+    char          first_link[2048];
+    char          err[256];
+} job_work_t;
 
 static void *job_worker_thread(void *arg) {
     dl_slot_t *s = (dl_slot_t *)arg;
-    app_config_t cfg;
-    config_get(&cfg);
-
-    char err[256] = {0};
+    job_work_t *w = calloc(1, sizeof(*w));
+    if (!w) {
+        fail_job(s, "out of memory", NULL);
+        pthread_mutex_lock(&g_dl_mx);
+        s->worker_active = 0;
+        g_active_cnt--;
+        pthread_cond_broadcast(&g_dl_cv);
+        pthread_mutex_unlock(&g_dl_mx);
+        return NULL;
+    }
+    config_get(&w->cfg);
 
     pthread_mutex_lock(&g_dl_mx);
     if (s->started_at == 0) s->started_at = now_sec();
     s->error[0] = '\0';
     pthread_mutex_unlock(&g_dl_mx);
 
-    /* Step 1: Resolve magnet / torrent / Real-Debrid link if we don't yet have direct_url */
+    log_info("dl #%d worker started (dest=%s, bypass_rd=%d)", s->id, s->dest_dir, s->bypass_rd);
+
+    /* Step 1: Resolve magnet / torrent / Real-Debrid link */
     if (!s->direct_url[0]) {
         rd_link_kind_t kind = rd_classify_url(s->input_url);
         if (s->rd_torrent_id[0] || kind == RD_LINK_MAGNET) {
-            int r = resolve_magnet_or_torrent(s, &cfg, err, sizeof(err));
+            int r = resolve_magnet_or_torrent(s, &w->cfg, w->err, sizeof(w->err));
             if (r == -2) goto handle_pause_or_cancel;
-            if (r != 0) { fail_job(s, err, &cfg); goto finish_worker; }
+            if (r != 0) { fail_job(s, w->err, &w->cfg); goto finish_worker; }
             kind = rd_classify_url(s->input_url);
         }
 
@@ -654,53 +745,58 @@ static void *job_worker_thread(void *arg) {
             pthread_mutex_unlock(&g_dl_mx);
         } else {
             set_job_status(s, DL_RESOLVING, "Unrestricting link via Real-Debrid...");
-            rd_download_t rd;
-            if (rd_unrestrict_link(cfg.rd_api_key, cfg.doh_url, s->input_url, s->password, &rd, err, sizeof(err)) != 0) {
-                /* Try folder unrestrict if single link failed and it's not an auth error */
-                if (!strstr(err, "code 8") && !strstr(err, "code 9") && !strstr(err, "not configured")) {
+            log_info("dl #%d calling Real-Debrid /unrestrict/link", s->id);
+            if (rd_unrestrict_link(w->cfg.rd_api_key, w->cfg.doh_url, s->input_url, s->password,
+                                   &w->rd, w->err, sizeof(w->err)) != 0) {
+                if (!strstr(w->err, "code 8") && !strstr(w->err, "code 9") && !strstr(w->err, "not configured")) {
                     char **flinks = NULL;
                     size_t fcnt = 0;
                     char ferr[128] = {0};
-                    if (rd_unrestrict_folder(cfg.rd_api_key, cfg.doh_url, s->input_url, &flinks, &fcnt, ferr, sizeof(ferr)) == 0 && fcnt > 0) {
-                        dl_add_opts_t sub;
-                        memset(&sub, 0, sizeof(sub));
-                        sub.auto_extract         = s->auto_extract;
-                        sub.delete_after_extract = s->delete_after_extract;
-                        sub.extract_subfolder    = s->extract_subfolder;
-                        sub.connections          = s->req_connections;
-                        str_copy(sub.dest_dir, sizeof(sub.dest_dir), s->dest_dir);
-                        str_copy(sub.password, sizeof(sub.password), s->password);
-                        for (size_t i = 1; i < fcnt; i++) {
-                            char se[128];
-                            downloader_add_url(flinks[i], &sub, se, sizeof(se));
+                    if (rd_unrestrict_folder(w->cfg.rd_api_key, w->cfg.doh_url, s->input_url,
+                                             &flinks, &fcnt, ferr, sizeof(ferr)) == 0 && fcnt > 0) {
+                        dl_add_opts_t *sub = calloc(1, sizeof(*sub));
+                        if (sub) {
+                            sub->auto_extract         = s->auto_extract;
+                            sub->delete_after_extract = s->delete_after_extract;
+                            sub->extract_subfolder    = s->extract_subfolder;
+                            sub->connections          = s->req_connections;
+                            str_copy(sub->dest_dir, sizeof(sub->dest_dir), s->dest_dir);
+                            str_copy(sub->password, sizeof(sub->password), s->password);
+                            for (size_t i = 1; i < fcnt; i++) {
+                                char se[128];
+                                downloader_add_url(flinks[i], sub, se, sizeof(se));
+                            }
+                            free(sub);
                         }
-                        char first_link[2048];
-                        str_copy(first_link, sizeof(first_link), flinks[0]);
+                        str_copy(w->first_link, sizeof(w->first_link), flinks[0]);
                         for (size_t i = 0; i < fcnt; i++) free(flinks[i]);
                         free(flinks);
-                        if (rd_unrestrict_link(cfg.rd_api_key, cfg.doh_url, first_link, s->password, &rd, err, sizeof(err)) != 0) {
-                            fail_job(s, err, &cfg);
+                        if (rd_unrestrict_link(w->cfg.rd_api_key, w->cfg.doh_url, w->first_link,
+                                               s->password, &w->rd, w->err, sizeof(w->err)) != 0) {
+                            fail_job(s, w->err, &w->cfg);
                             goto finish_worker;
                         }
                     } else {
                         for (size_t i = 0; i < fcnt; i++) free(flinks[i]);
                         free(flinks);
-                        fail_job(s, err, &cfg);
+                        fail_job(s, w->err, &w->cfg);
                         goto finish_worker;
                     }
                 } else {
-                    fail_job(s, err, &cfg);
+                    fail_job(s, w->err, &w->cfg);
                     goto finish_worker;
                 }
             }
             pthread_mutex_lock(&g_dl_mx);
-            str_copy(s->direct_url, sizeof(s->direct_url), rd.download_url);
-            str_copy(s->host, sizeof(s->host), rd.host[0] ? rd.host : "real-debrid.com");
-            if (!s->filename[0] && rd.filename[0]) {
-                sanitize_filename(rd.filename, s->filename, sizeof(s->filename));
+            str_copy(s->direct_url, sizeof(s->direct_url), w->rd.download_url);
+            str_copy(s->host, sizeof(s->host), w->rd.host[0] ? w->rd.host : "real-debrid.com");
+            if (!s->filename[0] && w->rd.filename[0]) {
+                sanitize_filename(w->rd.filename, s->filename, sizeof(s->filename));
             }
-            if (rd.filesize > 0) s->bytes_total = rd.filesize;
+            if (w->rd.filesize > 0) s->bytes_total = w->rd.filesize;
             pthread_mutex_unlock(&g_dl_mx);
+            log_info("dl #%d unrestricted: %s (%llu bytes, host=%s)",
+                     s->id, s->filename, (unsigned long long)s->bytes_total, s->host);
         }
     }
 
@@ -708,21 +804,20 @@ static void *job_worker_thread(void *arg) {
 
     /* Step 2: Probe direct URL for size, Range capability, and filename */
     set_job_status(s, DL_RESOLVING, "Probing download server...");
-    http_probe_t probe;
-    int probe_ok = (http_probe_url(s->direct_url, cfg.doh_url, &probe) == 0);
-    if (!probe_ok && probe.status >= 400) {
-        snprintf(err, sizeof(err), "Download server returned HTTP %ld", probe.status);
-        fail_job(s, err, &cfg);
+    int probe_ok = (http_probe_url(s->direct_url, w->cfg.doh_url, &w->probe) == 0);
+    if (!probe_ok && w->probe.status >= 400) {
+        snprintf(w->err, sizeof(w->err), "Download server returned HTTP %ld", w->probe.status);
+        fail_job(s, w->err, &w->cfg);
         goto finish_worker;
     }
 
     pthread_mutex_lock(&g_dl_mx);
-    if (probe_ok && probe.content_length > 0) {
-        s->bytes_total = (uint64_t)probe.content_length;
+    if (probe_ok && w->probe.content_length > 0) {
+        s->bytes_total = (uint64_t)w->probe.content_length;
     }
     if (!s->filename[0]) {
-        if (probe_ok && probe.filename[0]) {
-            sanitize_filename(probe.filename, s->filename, sizeof(s->filename));
+        if (probe_ok && w->probe.filename[0]) {
+            sanitize_filename(w->probe.filename, s->filename, sizeof(s->filename));
         } else {
             url_extract_filename(s->direct_url, s->filename, sizeof(s->filename));
         }
@@ -730,38 +825,36 @@ static void *job_worker_thread(void *arg) {
     s->is_archive = is_archive_filename(s->filename);
     pthread_mutex_unlock(&g_dl_mx);
 
-    /* Ensure destination directory exists & validate Sony storage confinement */
-    char valid_dir[STORAGE_PATH_MAX];
-    if (storage_resolve_target(s->dest_dir, valid_dir, sizeof(valid_dir)) != 0 || mkdir_p(valid_dir) != 0) {
-        fail_job(s, "destination path is invalid or not writable", &cfg);
+    if (storage_resolve_target(s->dest_dir, w->valid_dir, sizeof(w->valid_dir)) != 0 ||
+        mkdir_p(w->valid_dir) != 0) {
+        fail_job(s, "destination path is invalid or not writable", &w->cfg);
         goto finish_worker;
     }
 
-    /* Check free disk space */
     uint64_t free_b = 0;
-    if (s->bytes_total > 0 && storage_free_space(valid_dir, &free_b, NULL) == 0) {
+    if (s->bytes_total > 0 && storage_free_space(w->valid_dir, &free_b, NULL) == 0) {
         if (free_b < s->bytes_total + (16ULL * 1024 * 1024)) {
             char need_s[32], free_s[32];
             format_bytes(s->bytes_total, need_s, sizeof(need_s));
             format_bytes(free_b, free_s, sizeof(free_s));
-            snprintf(err, sizeof(err), "not enough disk space on %s (need %s, free %s)", valid_dir, need_s, free_s);
-            fail_job(s, err, &cfg);
+            snprintf(w->err, sizeof(w->err), "not enough disk space on %s (need %s, free %s)",
+                     w->valid_dir, need_s, free_s);
+            fail_job(s, w->err, &w->cfg);
             goto finish_worker;
         }
     }
 
-    /* Determine final & partial paths */
     int skipped = 0;
-    char final_path[1024];
     if (!s->final_path[0]) {
-        if (choose_final_path(valid_dir, s->filename, cfg.collision_mode, final_path, sizeof(final_path), &skipped) != 0) {
-            fail_job(s, "too many filename collisions in destination folder", &cfg);
+        if (choose_final_path(w->valid_dir, s->filename, w->cfg.collision_mode,
+                              w->final_path, sizeof(w->final_path), &skipped) != 0) {
+            fail_job(s, "too many filename collisions in destination folder", &w->cfg);
             goto finish_worker;
         }
         pthread_mutex_lock(&g_dl_mx);
-        str_copy(s->final_path, sizeof(s->final_path), final_path);
-        snprintf(s->part_path, sizeof(s->part_path), "%s.rdpart", final_path);
-        snprintf(s->meta_path, sizeof(s->meta_path), "%s.rdmeta", final_path);
+        str_copy(s->final_path, sizeof(s->final_path), w->final_path);
+        snprintf(s->part_path, sizeof(s->part_path), "%s.rdpart", w->final_path);
+        snprintf(s->meta_path, sizeof(s->meta_path), "%s.rdmeta", w->final_path);
         pthread_mutex_unlock(&g_dl_mx);
     }
 
@@ -776,12 +869,12 @@ static void *job_worker_thread(void *arg) {
         goto finish_worker;
     }
 
-    /* Step 3: Start download (multi-connection segmented vs single-stream) */
-    int want_conns = s->req_connections > 0 ? s->req_connections : cfg.connections;
+    /* Step 3: Start transfer (multi-connection segmented vs single-stream) */
+    int want_conns = s->req_connections > 0 ? s->req_connections : w->cfg.connections;
     if (want_conns < 1) want_conns = 1;
     if (want_conns > DL_MAX_SEGMENTS) want_conns = DL_MAX_SEGMENTS;
 
-    int use_segmented = (probe_ok && probe.accept_ranges &&
+    int use_segmented = (probe_ok && w->probe.accept_ranges &&
                          s->bytes_total >= DL_MIN_SEG_BYTES && want_conns > 1);
 
     set_job_status(s, DL_DOWNLOADING, use_segmented ? "Downloading (multi-connection)..." : "Downloading...");
@@ -789,9 +882,9 @@ static void *job_worker_thread(void *arg) {
              s->id, s->filename, (unsigned long long)s->bytes_total,
              use_segmented ? "segmented" : "single", use_segmented ? want_conns : 1, s->final_path);
 
-    monitor_arg_t mon = { .slot = s, .done = 0, .keep_awake = cfg.keep_awake };
+    monitor_arg_t mon = { .slot = s, .done = 0, .keep_awake = w->cfg.keep_awake };
     pthread_t mon_thr;
-    int mon_started = (pthread_create(&mon_thr, NULL, monitor_thread, &mon) == 0);
+    int mon_started = (thread_spawn(&mon_thr, monitor_thread, &mon) == 0);
 
     int dl_rc = 0;
 
@@ -799,19 +892,27 @@ static void *job_worker_thread(void *arg) {
         seg_ctx_t *ctx = calloc(1, sizeof(*ctx));
         if (!ctx) {
             dl_rc = -1;
-            str_copy(err, sizeof(err), "out of memory");
+            str_copy(w->err, sizeof(w->err), "out of memory");
         } else {
             ctx->slot = s;
-            str_copy(ctx->url, sizeof(ctx->url), probe.final_url[0] ? probe.final_url : s->direct_url);
-            str_copy(ctx->doh_url, sizeof(ctx->doh_url), cfg.doh_url);
-            ctx->speed_limit_kbps = cfg.speed_limit_kbps;
+            str_copy(ctx->url, sizeof(ctx->url), w->probe.final_url[0] ? w->probe.final_url : s->direct_url);
+            str_copy(ctx->doh_url, sizeof(ctx->doh_url), w->cfg.doh_url);
+            ctx->speed_limit_kbps = w->cfg.speed_limit_kbps;
             pthread_mutex_init(&ctx->seg_mx, NULL);
+            pthread_mutex_init(&ctx->dns_mx, NULL);
             ctx->last_meta_ms = now_ms();
 
-            /* Try resuming from existing .rdpart + .rdmeta */
+            ctx->share = curl_share_init();
+            if (ctx->share) {
+                curl_share_setopt(ctx->share, CURLSHOPT_LOCKFUNC, curl_share_lock_cb);
+                curl_share_setopt(ctx->share, CURLSHOPT_UNLOCKFUNC, curl_share_unlock_cb);
+                curl_share_setopt(ctx->share, CURLSHOPT_USERDATA, ctx);
+                curl_share_setopt(ctx->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            }
+
             struct stat pst;
             int resumed = 0;
-            if (stat(s->part_path, &pst) == 0 && (uint64_t)pst.st_size == s->bytes_total &&
+            if (stat(s->part_path, &pst) == 0 && pst.st_size > 0 &&
                 load_meta_file(s->meta_path, s->bytes_total, &ctx->num_segs, ctx->segs) == 0) {
                 resumed = 1;
                 uint64_t done_sum = 0;
@@ -826,40 +927,44 @@ static void *job_worker_thread(void *arg) {
 
             ctx->fd = open(s->part_path, O_RDWR | O_CREAT, 0666);
             if (ctx->fd < 0) {
-                snprintf(err, sizeof(err), "cannot open %s: %s", s->part_path, strerror(errno));
+                snprintf(w->err, sizeof(w->err), "cannot open %s: %s", s->part_path, strerror(errno));
                 dl_rc = -1;
             } else {
                 if (!resumed) {
-                    if (ftruncate(ctx->fd, (off_t)s->bytes_total) != 0) {
-                        snprintf(err, sizeof(err), "ftruncate failed: %s", strerror(errno));
-                        dl_rc = -1;
-                    } else {
-                        ctx->num_segs = want_conns;
-                        int64_t chunk = (int64_t)(s->bytes_total / (uint64_t)want_conns);
-                        for (int i = 0; i < want_conns; i++) {
-                            ctx->segs[i].start    = (int64_t)i * chunk;
-                            ctx->segs[i].end      = (i == want_conns - 1)
-                                                    ? (int64_t)s->bytes_total - 1
-                                                    : ((int64_t)(i + 1) * chunk - 1);
-                            ctx->segs[i].done     = 0;
-                            ctx->segs[i].finished = 0;
+                    /* Avoid pre-zeroing massive files on exFAT USB drives (/mnt/usb*) */
+                    if (strncmp(w->valid_dir, "/mnt/usb", 8) != 0) {
+                        if (ftruncate(ctx->fd, (off_t)s->bytes_total) != 0) {
+                            log_warn("dl #%d ftruncate skipped (%s); writing directly", s->id, strerror(errno));
                         }
-                        pthread_mutex_lock(&g_dl_mx);
-                        s->num_segments = want_conns;
-                        pthread_mutex_unlock(&g_dl_mx);
-                        save_meta_file(s->meta_path, s->bytes_total, ctx->num_segs, ctx->segs);
                     }
+                    ctx->num_segs = want_conns;
+                    int64_t chunk = (int64_t)(s->bytes_total / (uint64_t)want_conns);
+                    for (int i = 0; i < want_conns; i++) {
+                        ctx->segs[i].start    = (int64_t)i * chunk;
+                        ctx->segs[i].end      = (i == want_conns - 1)
+                                                ? (int64_t)s->bytes_total - 1
+                                                : ((int64_t)(i + 1) * chunk - 1);
+                        ctx->segs[i].done     = 0;
+                        ctx->segs[i].finished = 0;
+                    }
+                    pthread_mutex_lock(&g_dl_mx);
+                    s->num_segments = want_conns;
+                    pthread_mutex_unlock(&g_dl_mx);
+                    save_meta_file(s->meta_path, s->bytes_total, ctx->num_segs, ctx->segs);
                 }
 
-                if (dl_rc == 0) {
-                    pthread_t threads[DL_MAX_SEGMENTS];
-                    seg_worker_arg_t wargs[DL_MAX_SEGMENTS];
-                    int launched[DL_MAX_SEGMENTS] = {0};
+                pthread_t threads[DL_MAX_SEGMENTS];
+                seg_worker_arg_t *wargs = calloc(DL_MAX_SEGMENTS, sizeof(*wargs));
+                int launched[DL_MAX_SEGMENTS] = {0};
 
+                if (!wargs) {
+                    dl_rc = -1;
+                    str_copy(w->err, sizeof(w->err), "out of memory");
+                } else {
                     for (int i = 0; i < ctx->num_segs; i++) {
                         wargs[i].ctx     = ctx;
                         wargs[i].seg_idx = i;
-                        if (pthread_create(&threads[i], NULL, seg_worker_thread, &wargs[i]) == 0) {
+                        if (thread_spawn(&threads[i], seg_worker_thread, &wargs[i]) == 0) {
                             launched[i] = 1;
                         } else {
                             ctx->abort_all = 1;
@@ -869,6 +974,7 @@ static void *job_worker_thread(void *arg) {
                     for (int i = 0; i < ctx->num_segs; i++) {
                         if (launched[i]) pthread_join(threads[i], NULL);
                     }
+                    free(wargs);
 
                     save_meta_file(s->meta_path, s->bytes_total, ctx->num_segs, ctx->segs);
 
@@ -878,27 +984,28 @@ static void *job_worker_thread(void *arg) {
                     }
                     if (!all_done && !s->pause_req && !s->cancel_req && g_running) {
                         dl_rc = -1;
-                        str_copy(err, sizeof(err), ctx->err[0] ? ctx->err : "download incomplete");
+                        str_copy(w->err, sizeof(w->err), ctx->err[0] ? ctx->err : "download incomplete");
                     }
                 }
                 close(ctx->fd);
             }
+            if (ctx->share) curl_share_cleanup(ctx->share);
+            pthread_mutex_destroy(&ctx->dns_mx);
             pthread_mutex_destroy(&ctx->seg_mx);
             free(ctx);
         }
     } else {
-        /* Single-stream download (with resume if server supports Range and partial file exists) */
         struct stat pst;
         uint64_t resume_from = 0;
         int open_flags = O_WRONLY | O_CREAT | O_TRUNC;
-        if (probe_ok && probe.accept_ranges && stat(s->part_path, &pst) == 0 && pst.st_size > 0 &&
+        if (probe_ok && w->probe.accept_ranges && stat(s->part_path, &pst) == 0 && pst.st_size > 0 &&
             (s->bytes_total == 0 || (uint64_t)pst.st_size < s->bytes_total)) {
             resume_from = (uint64_t)pst.st_size;
             open_flags  = O_WRONLY | O_CREAT | O_APPEND;
         }
         int fd = open(s->part_path, open_flags, 0666);
         if (fd < 0) {
-            snprintf(err, sizeof(err), "cannot open %s: %s", s->part_path, strerror(errno));
+            snprintf(w->err, sizeof(w->err), "cannot open %s: %s", s->part_path, strerror(errno));
             dl_rc = -1;
         } else {
             single_ctx_t sc;
@@ -915,11 +1022,11 @@ static void *job_worker_thread(void *arg) {
 
             CURL *c = curl_easy_init();
             if (!c) {
-                str_copy(err, sizeof(err), "curl_easy_init failed");
+                str_copy(w->err, sizeof(w->err), "curl_easy_init failed");
                 dl_rc = -1;
             } else {
-                const char *dl_url = (probe_ok && probe.final_url[0]) ? probe.final_url : s->direct_url;
-                http_apply_common(c, dl_url, cfg.doh_url);
+                const char *dl_url = (probe_ok && w->probe.final_url[0]) ? w->probe.final_url : s->direct_url;
+                http_apply_common(c, dl_url, w->cfg.doh_url);
                 if (resume_from > 0) curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume_from);
                 curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, single_write_cb);
                 curl_easy_setopt(c, CURLOPT_WRITEDATA, &sc);
@@ -928,9 +1035,9 @@ static void *job_worker_thread(void *arg) {
                 curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
                 curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
                 curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-                if (cfg.speed_limit_kbps > 0) {
+                if (w->cfg.speed_limit_kbps > 0) {
                     curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE,
-                                     (curl_off_t)((int64_t)cfg.speed_limit_kbps * 1024LL));
+                                     (curl_off_t)((int64_t)w->cfg.speed_limit_kbps * 1024LL));
                 }
 
                 CURLcode res = curl_easy_perform(c);
@@ -941,8 +1048,8 @@ static void *job_worker_thread(void *arg) {
                 if (!s->pause_req && !s->cancel_req && g_running) {
                     if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
                         dl_rc = -1;
-                        if (sc.err[0]) str_copy(err, sizeof(err), sc.err);
-                        else snprintf(err, sizeof(err), "download failed (HTTP %ld, %s)",
+                        if (sc.err[0]) str_copy(w->err, sizeof(w->err), sc.err);
+                        else snprintf(w->err, sizeof(w->err), "download failed (HTTP %ld, %s)",
                                       http_code, curl_easy_strerror(res));
                     }
                 }
@@ -960,14 +1067,13 @@ static void *job_worker_thread(void *arg) {
     if (s->pause_req || s->cancel_req || !g_running) goto handle_pause_or_cancel;
 
     if (dl_rc != 0) {
-        fail_job(s, err, &cfg);
+        fail_job(s, w->err, &w->cfg);
         goto finish_worker;
     }
 
-    /* Finalize file: rename .rdpart -> final_path and clean up .rdmeta */
     if (rename(s->part_path, s->final_path) != 0) {
-        snprintf(err, sizeof(err), "failed to finalize file: %s", strerror(errno));
-        fail_job(s, err, &cfg);
+        snprintf(w->err, sizeof(w->err), "failed to finalize file: %s", strerror(errno));
+        fail_job(s, w->err, &w->cfg);
         goto finish_worker;
     }
     unlink(s->meta_path);
@@ -975,7 +1081,7 @@ static void *job_worker_thread(void *arg) {
     int ext_id = 0;
     if (s->auto_extract && s->is_archive && !is_split_archive_secondary(s->filename)) {
         char ext_err[256] = {0};
-        ext_id = extractor_enqueue(s->final_path, valid_dir, s->password,
+        ext_id = extractor_enqueue(s->final_path, w->valid_dir, s->password,
                                    s->extract_subfolder, s->delete_after_extract,
                                    ext_err, sizeof(ext_err));
         if (ext_id < 0) {
@@ -1001,7 +1107,7 @@ static void *job_worker_thread(void *arg) {
              s->id, s->final_path, (unsigned long long)s->bytes_done,
              ext_id > 0 ? " [auto-extract queued]" : "");
 
-    if (cfg.notify_ps5) {
+    if (w->cfg.notify_ps5) {
         char body[256];
         snprintf(body, sizeof(body), "%s%s", s->filename, ext_id > 0 ? " — extracting..." : " saved to PS5");
         platform_notify("Download Complete", body);
@@ -1029,6 +1135,7 @@ handle_pause_or_cancel:
     log_info("dl #%d %s", s->id, s->cancel_req ? "cancelled" : "paused");
 
 finish_worker:
+    free(w);
     pthread_mutex_lock(&g_dl_mx);
     s->worker_active = 0;
     g_active_cnt--;
@@ -1041,16 +1148,18 @@ finish_worker:
 
 static void *dispatcher_thread(void *arg) {
     (void)arg;
+    app_config_t *cfg = malloc(sizeof(*cfg));
+    if (!cfg) return NULL;
+
     for (;;) {
         pthread_mutex_lock(&g_dl_mx);
         while (g_running) {
-            app_config_t cfg;
             pthread_mutex_unlock(&g_dl_mx);
-            config_get(&cfg);
+            config_get(cfg);
             pthread_mutex_lock(&g_dl_mx);
 
             int started_any = 0;
-            while (g_running && g_active_cnt < cfg.max_concurrent) {
+            while (g_running && g_active_cnt < cfg->max_concurrent) {
                 dl_slot_t *pick = NULL;
                 for (int i = 0; i < DL_MAX_JOBS; i++) {
                     if (g_slots[i].in_use && !g_slots[i].worker_active && g_slots[i].state == DL_QUEUED) {
@@ -1063,9 +1172,7 @@ static void *dispatcher_thread(void *arg) {
                 pick->cancel_req    = 0;
                 pick->state         = DL_RESOLVING;
                 g_active_cnt++;
-                pthread_t t;
-                if (pthread_create(&t, NULL, job_worker_thread, pick) == 0) {
-                    pthread_detach(t);
+                if (thread_spawn_detached(job_worker_thread, pick) == 0) {
                     started_any = 1;
                 } else {
                     pick->worker_active = 0;
@@ -1082,6 +1189,7 @@ static void *dispatcher_thread(void *arg) {
         pthread_mutex_unlock(&g_dl_mx);
         if (!running) break;
     }
+    free(cfg);
     return NULL;
 }
 
@@ -1102,7 +1210,7 @@ int downloader_init(const char *data_dir) {
     }
     pthread_mutex_unlock(&g_dl_mx);
 
-    if (pthread_create(&g_dispatcher, NULL, dispatcher_thread, NULL) != 0) {
+    if (thread_spawn(&g_dispatcher, dispatcher_thread, NULL) != 0) {
         pthread_mutex_lock(&g_dl_mx);
         g_running = 0;
         pthread_mutex_unlock(&g_dl_mx);
@@ -1122,7 +1230,6 @@ void downloader_shutdown(void) {
         if (g_slots[i].in_use) g_slots[i].pause_req = 1;
     }
     pthread_cond_broadcast(&g_dl_cv);
-    /* Wait briefly for active workers to unwind cleanly */
     int wait_loops = 0;
     while (g_active_cnt > 0 && wait_loops++ < 100) {
         pthread_mutex_unlock(&g_dl_mx);
@@ -1137,7 +1244,6 @@ static dl_slot_t *alloc_slot_locked(void) {
     for (int i = 0; i < DL_MAX_JOBS; i++) {
         if (!g_slots[i].in_use) return &g_slots[i];
     }
-    /* Evict oldest finished slot */
     dl_slot_t *oldest = NULL;
     for (int i = 0; i < DL_MAX_JOBS; i++) {
         if (!g_slots[i].worker_active &&
@@ -1162,19 +1268,23 @@ static void init_slot_opts(dl_slot_t *s, const dl_add_opts_t *opts, const app_co
 
 int downloader_add_url(const char *url, const dl_add_opts_t *opts, char *err, size_t err_cap) {
     if (!url) { str_copy(err, err_cap, "missing URL"); return -1; }
-    char clean[2048];
-    str_copy(clean, sizeof(clean), url);
+    char *clean = malloc(2048);
+    if (!clean) { str_copy(err, err_cap, "out of memory"); return -1; }
+    str_copy(clean, 2048, url);
     str_trim(clean);
     if (rd_classify_url(clean) == RD_LINK_INVALID) {
+        free(clean);
         str_copy(err, err_cap, "invalid link (expected http://, https://, or magnet:?)");
         return -1;
     }
 
-    app_config_t cfg;
-    config_get(&cfg);
-    const char *dest = (opts && opts->dest_dir[0]) ? opts->dest_dir : cfg.default_path;
+    app_config_t *cfg = config_dup();
+    if (!cfg) { free(clean); str_copy(err, err_cap, "out of memory"); return -1; }
+    const char *dest = (opts && opts->dest_dir[0]) ? opts->dest_dir : cfg->default_path;
     char validated[STORAGE_PATH_MAX];
     if (storage_resolve_target(dest, validated, sizeof(validated)) != 0) {
+        free(cfg);
+        free(clean);
         str_copy(err, err_cap, "selected Sony disk path is outside allowed mounted storage");
         return -1;
     }
@@ -1183,6 +1293,8 @@ int downloader_add_url(const char *url, const dl_add_opts_t *opts, char *err, si
     dl_slot_t *s = alloc_slot_locked();
     if (!s) {
         pthread_mutex_unlock(&g_dl_mx);
+        free(cfg);
+        free(clean);
         str_copy(err, err_cap, "download queue is full (128 active items)");
         return -1;
     }
@@ -1193,12 +1305,14 @@ int downloader_add_url(const char *url, const dl_add_opts_t *opts, char *err, si
     s->created_at = now_sec();
     str_copy(s->input_url, sizeof(s->input_url), clean);
     str_copy(s->status_detail, sizeof(s->status_detail), "queued");
-    init_slot_opts(s, opts, &cfg);
+    init_slot_opts(s, opts, cfg);
     str_copy(s->dest_dir, sizeof(s->dest_dir), validated);
     int id = s->id;
     pthread_cond_broadcast(&g_dl_cv);
     pthread_mutex_unlock(&g_dl_mx);
 
+    free(cfg);
+    free(clean);
     log_info("dl #%d queued -> %s", id, validated);
     return id;
 }
@@ -1209,6 +1323,8 @@ int downloader_add_batch(const char *multiline_urls, const dl_add_opts_t *opts,
         str_copy(err, err_cap, "no links provided");
         return -1;
     }
+    char *line = malloc(2048);
+    if (!line) { str_copy(err, err_cap, "out of memory"); return -1; }
     int added = 0;
     const char *p = multiline_urls;
     char last_err[256] = "no valid links found";
@@ -1216,7 +1332,6 @@ int downloader_add_batch(const char *multiline_urls, const dl_add_opts_t *opts,
         const char *nl = strpbrk(p, "\r\n");
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
         if (len > 0 && len < 2048) {
-            char line[2048];
             memcpy(line, p, len);
             line[len] = '\0';
             str_trim(line);
@@ -1231,6 +1346,7 @@ int downloader_add_batch(const char *multiline_urls, const dl_add_opts_t *opts,
         if (!nl) break;
         p = nl + 1;
     }
+    free(line);
     if (added == 0) {
         str_copy(err, err_cap, last_err);
         return -1;
@@ -1241,17 +1357,20 @@ int downloader_add_batch(const char *multiline_urls, const dl_add_opts_t *opts,
 int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
                                 const char *display_name, const dl_add_opts_t *opts,
                                 char *err, size_t err_cap) {
-    app_config_t cfg;
-    config_get(&cfg);
-    const char *dest = (opts && opts->dest_dir[0]) ? opts->dest_dir : cfg.default_path;
+    app_config_t *cfg = config_dup();
+    if (!cfg) { str_copy(err, err_cap, "out of memory"); return -1; }
+    const char *dest = (opts && opts->dest_dir[0]) ? opts->dest_dir : cfg->default_path;
     char validated[STORAGE_PATH_MAX];
     if (storage_resolve_target(dest, validated, sizeof(validated)) != 0) {
+        free(cfg);
         str_copy(err, err_cap, "selected Sony disk path is outside allowed storage");
         return -1;
     }
 
     char tid[64];
-    if (rd_add_torrent(cfg.rd_api_key, cfg.doh_url, torrent_bytes, torrent_len, tid, sizeof(tid), err, err_cap) != 0) {
+    if (rd_add_torrent(cfg->rd_api_key, cfg->doh_url, torrent_bytes, torrent_len,
+                       tid, sizeof(tid), err, err_cap) != 0) {
+        free(cfg);
         return -1;
     }
 
@@ -1259,6 +1378,7 @@ int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
     dl_slot_t *s = alloc_slot_locked();
     if (!s) {
         pthread_mutex_unlock(&g_dl_mx);
+        free(cfg);
         str_copy(err, err_cap, "download queue is full");
         return -1;
     }
@@ -1272,12 +1392,13 @@ int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
     if (display_name && display_name[0]) sanitize_filename(display_name, s->filename, sizeof(s->filename));
     str_copy(s->host, sizeof(s->host), "real-debrid.com");
     str_copy(s->status_detail, sizeof(s->status_detail), "torrent uploaded to Real-Debrid");
-    init_slot_opts(s, opts, &cfg);
+    init_slot_opts(s, opts, cfg);
     str_copy(s->dest_dir, sizeof(s->dest_dir), validated);
     int id = s->id;
     pthread_cond_broadcast(&g_dl_cv);
     pthread_mutex_unlock(&g_dl_mx);
 
+    free(cfg);
     log_info("dl #%d queued torrent %s -> %s", id, tid, validated);
     return id;
 }
@@ -1341,7 +1462,7 @@ int downloader_retry(int job_id) {
     pthread_mutex_lock(&g_dl_mx);
     dl_slot_t *s = find_slot_locked(job_id);
     if (!s || s->worker_active) { pthread_mutex_unlock(&g_dl_mx); return -1; }
-    s->direct_url[0] = '\0'; /* Re-unrestrict in case RD CDN link expired */
+    s->direct_url[0] = '\0';
     s->pause_req     = 0;
     s->cancel_req    = 0;
     s->error[0]      = '\0';
@@ -1355,11 +1476,7 @@ int downloader_retry(int job_id) {
 int downloader_remove(int job_id) {
     pthread_mutex_lock(&g_dl_mx);
     dl_slot_t *s = find_slot_locked(job_id);
-    if (!s) { pthread_mutex_unlock(&g_dl_mx); return -1; }
-    if (s->worker_active) {
-        pthread_mutex_unlock(&g_dl_mx);
-        return -1;
-    }
+    if (!s || s->worker_active) { pthread_mutex_unlock(&g_dl_mx); return -1; }
     s->in_use = 0;
     pthread_mutex_unlock(&g_dl_mx);
     return 0;
@@ -1463,13 +1580,11 @@ int downloader_queue_json(char **out_json) {
     sb_append_char(&sb, '[');
 
     pthread_mutex_lock(&g_dl_mx);
-    /* Sort active/newest first by collecting active pointers */
     dl_slot_t *list[DL_MAX_JOBS];
     int n = 0;
     for (int i = 0; i < DL_MAX_JOBS; i++) {
         if (g_slots[i].in_use) list[n++] = &g_slots[i];
     }
-    /* Simple bubble sort by descending id */
     for (int i = 0; i < n; i++) {
         for (int j = i + 1; j < n; j++) {
             if (list[j]->id > list[i]->id) {

@@ -100,3 +100,9 @@ int      sha256_file(const char *path, char hex_out[65], volatile int *cancel_fl
 int      read_entire_file(const char *path, char **out_buf, size_t *out_len, size_t max_bytes);
 int      write_file_atomic(const char *path, const void *data, size_t len);
 int      mkdir_p(const char *dir);
+
+/* Spawns a pthread with an explicit 1 MiB stack (essential on PS5 where default stack is tiny). */
+#include <pthread.h>
+#define APP_THREAD_STACK_BYTES (1024 * 1024)
+int      thread_spawn(pthread_t *out, void *(*fn)(void *), void *arg);
+int      thread_spawn_detached(void *(*fn)(void *), void *arg);

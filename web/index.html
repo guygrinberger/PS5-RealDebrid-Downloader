@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="rd-ps5-version" content="1.0.0">
+<meta name="rd-ps5-version" content="1.0.1">
 <title>PS5 Real-Debrid Downloader</title>
 <style>
 :root {
@@ -503,9 +503,10 @@ tr:hover td { background: rgba(255,255,255,0.025); }
 
     <div class="card">
       <div class="card-hd">
-        <h2 class="card-title">System Logs (API Keys Automatically Masked)</h2>
+        <h2 class="card-title">System Logs (Persistent Across Restarts · API Keys Masked)</h2>
         <div class="row">
           <button class="btn btn-sm" id="btn-logs-refresh">Refresh</button>
+          <a class="btn btn-sm" href="/api/logs?download=1" download="ps5-rd-app.log">Download Log</a>
           <button class="btn btn-sm" id="btn-logs-copy">Copy Diagnostics</button>
           <button class="btn btn-sm btn-danger" id="btn-logs-clear">Clear Logs</button>
         </div>
@@ -586,7 +587,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
   const DEMO = {
     status: {
       ok: true,
-      app: { name: "PS5 Real-Debrid Downloader", version: "1.0.0", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
+      app: { name: "PS5 Real-Debrid Downloader", version: "1.0.1", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
       system: { platform: "PS5", model: "CFI-2000 (PS5 Slim)", firmware: "14.42", fw_supported: true, lan_ip: "192.168.1.42", uptime_sec: 14820 },
       config: {
         has_api_key: true, rd_api_key: "RD7X••••••••K92M", default_path: "/data/downloads",
@@ -896,7 +897,8 @@ tr:hover td { background: rgba(255,255,255,0.025); }
           <div class="row">
             ${e.is_archive ? `<button class="btn btn-sm" data-arc-view="${esc(e.path)}">Inspect</button><button class="btn btn-sm btn-purple" data-arc-ext="${esc(e.path)}">Extract</button>` : ""}
             ${e.is_pkg ? `<button class="btn btn-sm" data-pkg-info="${esc(e.path)}">Info</button><button class="btn btn-sm btn-green" data-pkg-inst="${esc(e.path)}">Install</button>` : ""}
-            ${!e.is_dir ? `<button class="btn btn-sm" data-sha="${esc(e.path)}">SHA-256</button>` : ""}
+            ${!e.is_dir && /\.(log|txt|json|ini|md|cfg|xml|sh|conf)$/i.test(e.name) ? `<button class="btn btn-sm" data-file-view="${esc(e.path)}">View</button>` : ""}
+            ${!e.is_dir ? `<a class="btn btn-sm" href="/api/storage/read?path=${encodeURIComponent(e.path)}&download=1">Download</a><button class="btn btn-sm" data-sha="${esc(e.path)}">SHA-256</button>` : ""}
             <button class="btn btn-sm btn-danger" data-del="${esc(e.path)}">Delete</button>
           </div>
         </td>
@@ -910,6 +912,14 @@ tr:hover td { background: rgba(255,255,255,0.025); }
       });
       $("storage-rows").querySelectorAll("[data-arc-ext]").forEach((b) => {
         b.onclick = () => showExtractModal(b.dataset.arcExt);
+      });
+      $("storage-rows").querySelectorAll("[data-file-view]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const txt = await api(`/api/storage/read?path=${encodeURIComponent(b.dataset.fileView)}`);
+            openModal(b.dataset.fileView.split("/").pop(), `<p class="muted mono" style="font-size:12px;margin-top:0">${esc(b.dataset.fileView)}</p><pre class="log-box">${esc(txt || "(empty file)")}</pre>`);
+          } catch (e) { toast(e.message, "err"); }
+        };
       });
       $("storage-rows").querySelectorAll("[data-sha]").forEach((b) => {
         b.onclick = async () => {

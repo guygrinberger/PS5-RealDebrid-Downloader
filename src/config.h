@@ -33,10 +33,11 @@ typedef struct {
     char             passwords[CFG_MAX_PASSWORDS][128];
 } app_config_t;
 
-void config_defaults(app_config_t *cfg, const char *default_root);
-int  config_init(const char *data_dir, const char *default_root);
-void config_get(app_config_t *out);
-int  config_set(const app_config_t *in);
+void          config_defaults(app_config_t *cfg, const char *default_root);
+int           config_init(const char *data_dir, const char *default_root);
+void          config_get(app_config_t *out);
+app_config_t *config_dup(void);
+int           config_set(const app_config_t *in);
 int  config_update_from_json(const char *json_text, char *err_out, size_t err_cap);
 
 /* Serializes config to JSON. If mask_key != 0, masks rd_api_key for UI/logs and adds has_api_key. */

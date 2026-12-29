@@ -148,24 +148,29 @@ int storage_list_drives(storage_drive_t *out, int max_drives) {
 
 static int is_within_any_root_locked(const char *resolved) {
     ensure_roots_locked();
-    char rbuf[PATH_MAX];
+    char *rbuf = malloc(PATH_MAX);
+    if (!rbuf) return 0;
+    int found = 0;
     for (int i = 0; i < g_nroots; i++) {
         if (!root_is_mounted(g_roots[i])) continue;
         if (!realpath(g_roots[i], rbuf)) continue;
-        if (path_inside(resolved, rbuf)) return 1;
+        if (path_inside(resolved, rbuf)) { found = 1; break; }
     }
-    return 0;
+    free(rbuf);
+    return found;
 }
 
 int storage_resolve_existing(const char *path, char *resolved_out, size_t cap) {
     if (!path || !*path || !resolved_out || cap == 0) return -1;
-    char real[PATH_MAX];
-    if (!realpath(path, real)) return -1;
+    char *real = malloc(PATH_MAX);
+    if (!real) return -1;
+    if (!realpath(path, real)) { free(real); return -1; }
     pthread_mutex_lock(&g_st_mx);
     int ok = is_within_any_root_locked(real);
     pthread_mutex_unlock(&g_st_mx);
-    if (!ok) return -1;
+    if (!ok) { free(real); return -1; }
     str_copy(resolved_out, cap, real);
+    free(real);
     return 0;
 }
 

@@ -227,6 +227,13 @@ void config_get(app_config_t *out) {
     pthread_mutex_unlock(&g_cfg_mx);
 }
 
+app_config_t *config_dup(void) {
+    app_config_t *c = malloc(sizeof(*c));
+    if (!c) return NULL;
+    config_get(c);
+    return c;
+}
+
 int config_set(const app_config_t *in) {
     pthread_mutex_lock(&g_cfg_mx);
     g_cfg = *in;

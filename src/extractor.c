@@ -97,9 +97,9 @@ int extractor_list_entries(const char *archive_path, const char *password,
         return -1;
     }
 
-    app_config_t cfg;
-    config_get(&cfg);
-    struct archive *a = open_archive_reader(resolved, password, &cfg);
+    app_config_t *cfg = config_dup();
+    struct archive *a = open_archive_reader(resolved, password, cfg);
+    free(cfg);
     if (!a) {
         str_copy(err, err_cap, "could not open archive (unsupported format or unreadable)");
         return -1;
@@ -152,28 +152,29 @@ int extractor_list_entries(const char *archive_path, const char *password,
 }
 
 static void run_extraction_job(int idx) {
-    extract_job_t local;
+    extract_job_t *local = malloc(sizeof(*local));
+    app_config_t *cfg = config_dup();
+    if (!local || !cfg) { free(local); free(cfg); return; }
+
     pthread_mutex_lock(&g_ext_mx);
-    local = g_jobs[idx];
+    *local = g_jobs[idx];
     g_jobs[idx].state      = EXT_EXTRACTING;
     g_jobs[idx].started_at = now_sec();
     g_jobs[idx].error[0]   = '\0';
     pthread_mutex_unlock(&g_ext_mx);
 
-    app_config_t cfg;
-    config_get(&cfg);
-
     /* Step 1: Pre-scan total uncompressed size & entry count + free space check */
     uint64_t total_bytes = 0;
     int total_files = 0;
-    struct archive *scan = open_archive_reader(local.archive_path, local.password, &cfg);
+    struct archive *scan = open_archive_reader(local->archive_path, local->password, cfg);
     if (!scan) {
         pthread_mutex_lock(&g_ext_mx);
         g_jobs[idx].state       = EXT_FAILED;
         g_jobs[idx].finished_at = now_sec();
         str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "failed to open archive");
         pthread_mutex_unlock(&g_ext_mx);
-        log_err("extract: job #%d failed to open %s", local.id, local.archive_path);
+        log_err("extract: job #%d failed to open %s", local->id, local->archive_path);
+        free(local); free(cfg);
         return;
     }
     struct archive_entry *entry = NULL;
@@ -188,28 +189,34 @@ static void run_extraction_job(int idx) {
     archive_read_free(scan);
 
     /* Compute final destination directory */
-    char final_dest[STORAGE_PATH_MAX];
-    if (local.create_subfolder) {
-        const char *base = strrchr(local.archive_path, '/');
-        base = base ? base + 1 : local.archive_path;
+    char *final_dest = malloc(STORAGE_PATH_MAX);
+    char *validated_dest = malloc(STORAGE_PATH_MAX);
+    if (!final_dest || !validated_dest) {
+        free(final_dest); free(validated_dest); free(local); free(cfg);
+        return;
+    }
+    if (local->create_subfolder) {
+        const char *base = strrchr(local->archive_path, '/');
+        base = base ? base + 1 : local->archive_path;
         char folder[256];
         archive_strip_ext(base, folder, sizeof(folder));
         sanitize_filename(folder, folder, sizeof(folder));
-        snprintf(final_dest, sizeof(final_dest), "%s/%s", local.dest_dir, folder);
+        snprintf(final_dest, STORAGE_PATH_MAX, "%s/%s", local->dest_dir, folder);
     } else {
-        str_copy(final_dest, sizeof(final_dest), local.dest_dir);
+        str_copy(final_dest, STORAGE_PATH_MAX, local->dest_dir);
     }
 
-    char validated_dest[STORAGE_PATH_MAX];
-    if (storage_resolve_target(final_dest, validated_dest, sizeof(validated_dest)) != 0 ||
+    if (storage_resolve_target(final_dest, validated_dest, STORAGE_PATH_MAX) != 0 ||
         mkdir_p(validated_dest) != 0) {
         pthread_mutex_lock(&g_ext_mx);
         g_jobs[idx].state       = EXT_FAILED;
         g_jobs[idx].finished_at = now_sec();
         str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "could not create extraction destination folder");
         pthread_mutex_unlock(&g_ext_mx);
+        free(final_dest); free(validated_dest); free(local); free(cfg);
         return;
     }
+    free(final_dest);
 
     /* Check free disk space if total uncompressed size is known */
     uint64_t free_b = 0;
@@ -224,7 +231,8 @@ static void run_extraction_job(int idx) {
             snprintf(g_jobs[idx].error, sizeof(g_jobs[idx].error),
                      "insufficient disk space (need %s, free %s)", need_s, have_s);
             pthread_mutex_unlock(&g_ext_mx);
-            log_err("extract: job #%d insufficient space (%s needed, %s free)", local.id, need_s, have_s);
+            log_err("extract: job #%d insufficient space (%s needed, %s free)", local->id, need_s, have_s);
+            free(validated_dest); free(local); free(cfg);
             return;
         }
     }
@@ -236,16 +244,17 @@ static void run_extraction_job(int idx) {
     pthread_mutex_unlock(&g_ext_mx);
 
     log_info("extract: starting job #%d: %s -> %s (%d files)",
-             local.id, local.archive_path, validated_dest, total_files);
+             local->id, local->archive_path, validated_dest, total_files);
 
     /* Step 2: Actual extraction with Zip-Slip protection & live progress */
-    struct archive *a = open_archive_reader(local.archive_path, local.password, &cfg);
+    struct archive *a = open_archive_reader(local->archive_path, local->password, cfg);
     if (!a) {
         pthread_mutex_lock(&g_ext_mx);
         g_jobs[idx].state       = EXT_FAILED;
         g_jobs[idx].finished_at = now_sec();
         str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "failed to reopen archive for extraction");
         pthread_mutex_unlock(&g_ext_mx);
+        free(validated_dest); free(local); free(cfg);
         return;
     }
 
@@ -255,6 +264,13 @@ static void run_extraction_job(int idx) {
     int64_t last_awake = t_start;
     int failed = 0, cancelled = 0;
     char err_msg[256] = {0};
+    char *out_path = malloc(STORAGE_PATH_MAX);
+    char *parent   = malloc(STORAGE_PATH_MAX);
+    if (!out_path || !parent) {
+        archive_read_free(a);
+        free(out_path); free(parent); free(validated_dest); free(local); free(cfg);
+        return;
+    }
 
     int r;
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
@@ -274,9 +290,8 @@ static void run_extraction_job(int idx) {
         str_copy(rel, sizeof(rel), pn);
         for (char *q = rel; *q; q++) if (*q == '\\') *q = '/';
 
-        char out_path[STORAGE_PATH_MAX];
-        int n = snprintf(out_path, sizeof(out_path), "%s/%s", validated_dest, rel);
-        if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        int n = snprintf(out_path, STORAGE_PATH_MAX, "%s/%s", validated_dest, rel);
+        if (n < 0 || (size_t)n >= STORAGE_PATH_MAX) {
             str_copy(err_msg, sizeof(err_msg), "extracted path exceeds maximum length");
             failed = 1;
             break;
@@ -294,8 +309,7 @@ static void run_extraction_job(int idx) {
         }
 
         /* Ensure parent directory exists */
-        char parent[STORAGE_PATH_MAX];
-        str_copy(parent, sizeof(parent), out_path);
+        str_copy(parent, STORAGE_PATH_MAX, out_path);
         char *slash = strrchr(parent, '/');
         if (slash && slash > parent) {
             *slash = '\0';
@@ -346,7 +360,7 @@ static void run_extraction_job(int idx) {
                 g_jobs[idx].speed_bps  = bps;
                 pthread_mutex_unlock(&g_ext_mx);
 
-                if (cfg.keep_awake && now - last_awake > 20000) {
+                if (cfg->keep_awake && now - last_awake > 20000) {
                     platform_keep_awake();
                     last_awake = now;
                 }
@@ -385,9 +399,9 @@ static void run_extraction_job(int idx) {
 
     archive_read_free(a);
 
-    if (!cancelled && !failed && local.delete_source) {
-        if (unlink(local.archive_path) == 0) {
-            log_info("extract: deleted source archive %s after successful extraction", local.archive_path);
+    if (!cancelled && !failed && local->delete_source) {
+        if (unlink(local->archive_path) == 0) {
+            log_info("extract: deleted source archive %s after successful extraction", local->archive_path);
         }
     }
 
@@ -407,19 +421,24 @@ static void run_extraction_job(int idx) {
     pthread_mutex_unlock(&g_ext_mx);
 
     if (cancelled) {
-        log_warn("extract: job #%d cancelled", local.id);
+        log_warn("extract: job #%d cancelled", local->id);
     } else if (failed) {
-        log_err("extract: job #%d failed: %s", local.id, err_msg);
-        if (cfg.notify_ps5) platform_notify("Extraction Failed", err_msg);
+        log_err("extract: job #%d failed: %s", local->id, err_msg);
+        if (cfg->notify_ps5) platform_notify("Extraction Failed", err_msg);
     } else {
         log_info("extract: job #%d completed (%d files, %llu bytes) -> %s",
-                 local.id, done_files, (unsigned long long)done_bytes, validated_dest);
-        if (cfg.notify_ps5) {
+                 local->id, done_files, (unsigned long long)done_bytes, validated_dest);
+        if (cfg->notify_ps5) {
             char msg[256];
             snprintf(msg, sizeof(msg), "Extracted %d file(s) to %s", done_files, validated_dest);
             platform_notify("Archive Extracted", msg);
         }
     }
+    free(out_path);
+    free(parent);
+    free(validated_dest);
+    free(local);
+    free(cfg);
 }
 
 static void *extractor_thread(void *arg) {
@@ -454,7 +473,7 @@ int extractor_init(void) {
     memset((void *)g_cancel_flags, 0, sizeof(g_cancel_flags));
     pthread_mutex_unlock(&g_ext_mx);
 
-    if (pthread_create(&g_worker, NULL, extractor_thread, NULL) != 0) {
+    if (thread_spawn(&g_worker, extractor_thread, NULL) != 0) {
         pthread_mutex_lock(&g_ext_mx);
         g_running = 0;
         pthread_mutex_unlock(&g_ext_mx);

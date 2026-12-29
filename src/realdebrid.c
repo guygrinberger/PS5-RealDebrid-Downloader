@@ -146,14 +146,17 @@ int rd_unrestrict_link(const char *api_key, const char *doh_url,
         return -1;
     }
 
-    char enc_link[4096];
-    if (url_encode(link, enc_link, sizeof(enc_link)) < 0) {
+    char *enc_link = malloc(4096);
+    if (!enc_link) { str_copy(err, err_cap, "out of memory"); return -1; }
+    if (url_encode(link, enc_link, 4096) < 0) {
+        free(enc_link);
         str_copy(err, err_cap, "link too long");
         return -1;
     }
     strbuf_t body;
     sb_init(&body);
     sb_appendf(&body, "link=%s", enc_link);
+    free(enc_link);
     if (password && password[0]) {
         char enc_pw[512];
         if (url_encode(password, enc_pw, sizeof(enc_pw)) >= 0) {
@@ -201,19 +204,25 @@ int rd_unrestrict_folder(const char *api_key, const char *doh_url,
     *out_count = 0;
     if (check_key(api_key, err, err_cap) != 0) return -1;
 
-    char enc_link[4096];
-    if (url_encode(folder_link, enc_link, sizeof(enc_link)) < 0) {
+    char *enc_link = malloc(4096);
+    if (!enc_link) { str_copy(err, err_cap, "out of memory"); return -1; }
+    if (url_encode(folder_link, enc_link, 4096) < 0) {
+        free(enc_link);
         str_copy(err, err_cap, "folder link too long");
         return -1;
     }
-    char body[4200];
-    snprintf(body, sizeof(body), "link=%s", enc_link);
+    strbuf_t body;
+    sb_init(&body);
+    sb_appendf(&body, "link=%s", enc_link);
+    free(enc_link);
 
     char url[512];
     snprintf(url, sizeof(url), "%s/unrestrict/folder", g_rd_base);
     http_resp_t resp;
-    if (http_request("POST", url, api_key, "application/x-www-form-urlencoded",
-                     body, strlen(body), doh_url, 30, &resp) != 0) {
+    int rc = http_request("POST", url, api_key, "application/x-www-form-urlencoded",
+                          body.data, body.len, doh_url, 30, &resp);
+    sb_free(&body);
+    if (rc != 0) {
         str_copy(err, err_cap, resp.error);
         http_resp_free(&resp);
         return -1;
@@ -406,14 +415,17 @@ int rd_add_magnet(const char *api_key, const char *doh_url,
                   const char *magnet, char *out_id, size_t id_cap,
                   char *err, size_t err_cap) {
     if (check_key(api_key, err, err_cap) != 0) return -1;
-    char enc[8192];
-    if (url_encode(magnet, enc, sizeof(enc)) < 0) {
+    char *enc = malloc(8192);
+    if (!enc) { str_copy(err, err_cap, "out of memory"); return -1; }
+    if (url_encode(magnet, enc, 8192) < 0) {
+        free(enc);
         str_copy(err, err_cap, "magnet URI too long");
         return -1;
     }
     strbuf_t body;
     sb_init(&body);
     sb_appendf(&body, "magnet=%s", enc);
+    free(enc);
 
     char url[512];
     snprintf(url, sizeof(url), "%s/torrents/addMagnet", g_rd_base);

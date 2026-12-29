@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
 
     mkdir_p(data_dir);
     log_init(data_dir);
+    log_install_crash_handler();
     log_info("========================================================");
     log_info("%s v%s starting (min PS5 FW %s, nanoDNS DoH ready)",
              APP_NAME, APP_VERSION, APP_MIN_FW_STR);

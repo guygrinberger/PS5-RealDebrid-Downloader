@@ -99,7 +99,7 @@ int main(void) {
     assert(strstr(resp, "200 OK") != NULL);
     assert(strstr(resp, "SECRET_LOG_TOKEN_42") == NULL);
 
-    /* 7. Storage mkdir + list + sha256 */
+    /* 7. Storage mkdir + read file (inline + secret masking) */
     char mkb[512];
     snprintf(mkb, sizeof(mkb), "{\"path\":\"%s/folder1\"}", tmp);
     snprintf(req, sizeof(req),
@@ -107,6 +107,16 @@ int main(void) {
              strlen(mkb), mkb);
     assert(raw_http(port, req, resp, 256 * 1024) > 0);
     assert(strstr(resp, "200 OK") != NULL);
+
+    char logf[512];
+    snprintf(logf, sizeof(logf), "%s/folder1/sample.log", tmp);
+    const char *sample_txt = "hello world api_key=SHOULD_HIDE_123\n";
+    assert(write_file_atomic(logf, sample_txt, strlen(sample_txt)) == 0);
+    snprintf(req, sizeof(req), "GET /api/storage/read?path=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", logf);
+    assert(raw_http(port, req, resp, 256 * 1024) > 0);
+    assert(strstr(resp, "200 OK") != NULL);
+    assert(strstr(resp, "hello world") != NULL);
+    assert(strstr(resp, "SHOULD_HIDE_123") == NULL);
 
     /* 8. 404 on unknown endpoint */
     assert(raw_http(port, "GET /api/does-not-exist HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", resp, 256 * 1024) > 0);
