@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="rd-ps5-version" content="1.0.1">
+<meta name="rd-ps5-version" content="1.0.2">
 <title>PS5 Real-Debrid Downloader</title>
 <style>
 :root {
@@ -587,7 +587,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
   const DEMO = {
     status: {
       ok: true,
-      app: { name: "PS5 Real-Debrid Downloader", version: "1.0.1", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
+      app: { name: "PS5 Real-Debrid Downloader", version: "1.0.2", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
       system: { platform: "PS5", model: "CFI-2000 (PS5 Slim)", firmware: "14.42", fw_supported: true, lan_ip: "192.168.1.42", uptime_sec: 14820 },
       config: {
         has_api_key: true, rd_api_key: "RD7X••••••••K92M", default_path: "/data/downloads",
@@ -1292,9 +1292,20 @@ tr:hover td { background: rgba(255,255,255,0.025); }
     $("update-status").textContent = "Checking GitHub releases...";
     try {
       const r = await api("/api/update/check");
-      $("update-status").innerHTML = r.update_available
-        ? `Update available: <strong>v${esc(r.latest)}</strong> — <a href="${esc(r.url)}" target="_blank" rel="noopener">Open Release</a>`
-        : `Up to date (v${esc(r.current)}).`;
+      if (r.update_available) {
+        $("update-status").innerHTML = `Update available: <strong>v${esc(r.latest)}</strong> — <a href="${esc(r.url)}" target="_blank" rel="noopener">Release Notes</a> <button class="btn btn-sm btn-green" id="btn-install-upd" style="margin-left:8px">Install v${esc(r.latest)} on PS5</button>`;
+        $("btn-install-upd").onclick = async () => {
+          if (!confirm(`Download, SHA-256 verify, and install v${r.latest} directly on your PS5?`)) return;
+          $("update-status").textContent = "Downloading & verifying update ELF...";
+          try {
+            const ir = await api("/api/update/install", { method: "POST" });
+            toast(`Updated to ${ir.tag}! Reloading in 3 seconds...`);
+            setTimeout(() => location.reload(), 3000);
+          } catch (e) { toast(e.message, "err"); $("update-status").textContent = e.message; }
+        };
+      } else {
+        $("update-status").textContent = `Up to date (v${r.current}).`;
+      }
     } catch (e) { $("update-status").textContent = e.message; }
   };
   $("btn-logs-refresh").onclick = loadLogs;

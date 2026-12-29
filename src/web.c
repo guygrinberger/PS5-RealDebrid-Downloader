@@ -16,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -786,6 +787,128 @@ static void handle_update_check(int fd) {
     sb_free(&sb);
 }
 
+static void sync_pldmgr_elf(const void *elf_data, size_t elf_len) {
+#ifdef __PROSPERO__
+    const char *dir = "/data/pldmgr/payloads/local/ps5-realdebrid-downloader";
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (str_iends_with(ent->d_name, ".elf")) {
+            char dst[640];
+            snprintf(dst, sizeof(dst), "%s/%s", dir, ent->d_name);
+            if (write_file_atomic(dst, elf_data, elf_len) == 0) {
+                log_info("update: updated Payload Manager binary %s", dst);
+            }
+        }
+    }
+    closedir(d);
+#else
+    (void)elf_data; (void)elf_len;
+#endif
+}
+
+static void handle_update_install(int fd) {
+    app_config_t *cfg = config_dup();
+    if (!cfg) { send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+
+    char api_url[256];
+    snprintf(api_url, sizeof(api_url), "https://api.github.com/repos/%s/releases/latest", APP_GITHUB_REPO);
+    http_resp_t resp;
+    if (http_request("GET", api_url, NULL, NULL, NULL, 0, cfg->doh_url, 20, &resp) != 0 || resp.status != 200) {
+        free(cfg);
+        send_err(fd, "502 Bad Gateway", resp.error[0] ? resp.error : "failed to fetch latest release");
+        http_resp_free(&resp);
+        return;
+    }
+
+    json_val_t *j = json_parse(resp.body);
+    http_resp_free(&resp);
+    if (!j || j->type != JSON_OBJ) {
+        json_free(j); free(cfg);
+        send_err(fd, "502 Bad Gateway", "invalid GitHub release metadata");
+        return;
+    }
+
+    char elf_url[1024] = {0}, sum_url[1024] = {0}, tag[64] = {0};
+    str_copy(tag, sizeof(tag), json_as_str(json_obj_get(j, "tag_name"), ""));
+    const json_val_t *assets = json_obj_get(j, "assets");
+    size_t n = json_arr_len(assets);
+    for (size_t i = 0; i < n; i++) {
+        const json_val_t *a = json_arr_get(assets, i);
+        const char *name = json_as_str(json_obj_get(a, "name"), "");
+        const char *dl   = json_as_str(json_obj_get(a, "browser_download_url"), "");
+        if (strcmp(name, "ps5-realdebrid-downloader.elf") == 0) str_copy(elf_url, sizeof(elf_url), dl);
+        else if (strcmp(name, "SHA256SUMS.txt") == 0) str_copy(sum_url, sizeof(sum_url), dl);
+    }
+    json_free(j);
+
+    if (!elf_url[0]) {
+        free(cfg);
+        send_err(fd, "502 Bad Gateway", "no ps5-realdebrid-downloader.elf asset in latest release");
+        return;
+    }
+
+    log_info("update: downloading %s (%s)", tag, elf_url);
+    http_resp_t elf_resp;
+    if (http_request("GET", elf_url, NULL, NULL, NULL, 0, cfg->doh_url, 120, &elf_resp) != 0 ||
+        elf_resp.status != 200 || elf_resp.body_len < 64 || memcmp(elf_resp.body, "\x7f" "ELF", 4) != 0) {
+        free(cfg);
+        send_err(fd, "502 Bad Gateway", "failed to download valid ELF binary");
+        http_resp_free(&elf_resp);
+        return;
+    }
+
+    char actual_sha[65];
+    sha256_bytes(elf_resp.body, elf_resp.body_len, actual_sha);
+
+    if (sum_url[0]) {
+        http_resp_t sum_resp;
+        if (http_request("GET", sum_url, NULL, NULL, NULL, 0, cfg->doh_url, 20, &sum_resp) == 0 &&
+            sum_resp.status == 200 && sum_resp.body) {
+            if (!strstr(sum_resp.body, actual_sha)) {
+                log_err("update: SHA-256 mismatch (got %s)", actual_sha);
+                http_resp_free(&sum_resp);
+                http_resp_free(&elf_resp);
+                free(cfg);
+                send_err(fd, "502 Bad Gateway", "SHA-256 verification failed");
+                return;
+            }
+            log_info("update: SHA-256 verified (%s)", actual_sha);
+        }
+        http_resp_free(&sum_resp);
+    }
+    free(cfg);
+
+    char udir[640], upath[700];
+    snprintf(udir, sizeof(udir), "%s/update", g_data_dir);
+    mkdir_p(udir);
+    snprintf(upath, sizeof(upath), "%s/ps5-realdebrid-downloader.elf", udir);
+    if (write_file_atomic(upath, elf_resp.body, elf_resp.body_len) != 0) {
+        http_resp_free(&elf_resp);
+        send_err(fd, "500 Internal Server Error", "failed to save update ELF");
+        return;
+    }
+    sync_pldmgr_elf(elf_resp.body, elf_resp.body_len);
+    http_resp_free(&elf_resp);
+
+    char err[256] = {0};
+    if (platform_handover_elf(upath, err, sizeof(err)) != 0) {
+        send_err(fd, "500 Internal Server Error", err);
+        return;
+    }
+
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"tag\":");
+    sb_append_json_str(&sb, tag);
+    sb_append(&sb, ",\"sha256\":");
+    sb_append_json_str(&sb, actual_sha);
+    sb_append_char(&sb, '}');
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
 static void handle_rd_unrestrict(int fd, const char *body) {
     json_val_t *j = json_parse(body);
     const char *link = j ? json_as_str(json_obj_get(j, "link"), "") : "";
@@ -1063,6 +1186,10 @@ static void dispatch_request(int fd, const http_req_t *req) {
     }
     if (is_get && strcmp(req->path, "/api/update/check") == 0) {
         handle_update_check(fd);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/update/install") == 0) {
+        handle_update_install(fd);
         return;
     }
 

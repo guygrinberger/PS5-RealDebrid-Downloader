@@ -69,6 +69,7 @@ int main(int argc, char **argv) {
              APP_NAME, APP_VERSION, APP_MIN_FW_STR);
 
     platform_init();
+    platform_stop_previous_instance(data_dir);
     http_global_init();
 
 #ifndef __PROSPERO__
@@ -103,6 +104,10 @@ int main(int argc, char **argv) {
     platform_notify(APP_NAME " Ready", welcome);
 
     while (!g_quit) {
+        if (platform_stop_flag_exists(data_dir)) {
+            log_info("main: stop flag detected (newer instance taking over)");
+            break;
+        }
         sleep(1);
     }
 
@@ -111,6 +116,7 @@ int main(int argc, char **argv) {
     downloader_shutdown();
     extractor_shutdown();
     http_global_cleanup();
+    platform_cleanup_instance_files(data_dir);
     log_close();
     return 0;
 }

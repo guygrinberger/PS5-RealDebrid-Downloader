@@ -14,6 +14,9 @@ typedef struct {
 } platform_info_t;
 
 void     platform_init(void);
+void     platform_stop_previous_instance(const char *data_dir);
+int      platform_stop_flag_exists(const char *data_dir);
+void     platform_cleanup_instance_files(const char *data_dir);
 void     platform_get_info(platform_info_t *out);
 uint32_t platform_own_ipv4(void);
 void     platform_get_lan_ip(char *out, size_t cap);
