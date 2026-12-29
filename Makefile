@@ -18,7 +18,7 @@ PS5_LIBS    := $(SDK)/target/lib/libcurl.a \
                $(SDK)/target/lib/libzstd.a \
                $(SDK)/target/lib/libbz2.a \
                $(SDK)/target/lib/libz.a \
-               -lSceNet -lSceSystemService -lkernel_sys -lpthread -lkernel -lm
+               -lSceNet -lSceSystemService -lkernel_sys -lpthread -lkernel
 
 HOSTCC      ?= $(shell command -v clang 2>/dev/null || echo gcc)
 HOSTCFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation -Isrc -Ibuild

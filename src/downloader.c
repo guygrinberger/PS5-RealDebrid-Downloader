@@ -391,7 +391,7 @@ static void *seg_worker_thread(void *arg) {
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
         curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 131072L);
         if (ctx->speed_limit_kbps > 0) {
-            curl_off_t per_conn = ((curl_off_t)ctx->speed_limit_kbps * 1024LL) / ctx->num_segs;
+            curl_off_t per_conn = (curl_off_t)(((int64_t)ctx->speed_limit_kbps * 1024LL) / ctx->num_segs);
             if (per_conn < 4096) per_conn = 4096;
             curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE, per_conn);
         }
@@ -929,7 +929,8 @@ static void *job_worker_thread(void *arg) {
                 curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
                 curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
                 if (cfg.speed_limit_kbps > 0) {
-                    curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)cfg.speed_limit_kbps * 1024LL);
+                    curl_easy_setopt(c, CURLOPT_MAX_RECV_SPEED_LARGE,
+                                     (curl_off_t)((int64_t)cfg.speed_limit_kbps * 1024LL));
                 }
 
                 CURLcode res = curl_easy_perform(c);
