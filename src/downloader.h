@@ -73,6 +73,10 @@ int  downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
                                  const char *display_name, const dl_add_opts_t *opts,
                                  char *err, size_t err_cap);
 
+/* Queues an existing Real-Debrid torrent ID (e.g. after selective file picking) to PS5 disk. */
+int  downloader_add_existing_torrent(const char *rd_torrent_id, const char *display_name,
+                                     const dl_add_opts_t *opts, char *err, size_t err_cap);
+
 int  downloader_pause(int job_id);
 int  downloader_resume(int job_id);
 int  downloader_cancel(int job_id, int delete_partial);

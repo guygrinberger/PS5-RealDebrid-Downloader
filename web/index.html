@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="rd-ps5-version" content="1.1.1">
+<meta name="rd-ps5-version" content="1.2.0">
 <title>PS5 Real-Debrid Downloader</title>
 <style>
 :root {
@@ -255,7 +255,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
         <div class="card-hd">
           <h2 class="card-title">Paste Real-Debrid Links</h2>
           <div class="row">
-            <button class="btn btn-sm" id="btn-preview-link" title="Unrestrict first link to inspect filename & size">Unrestrict Preview</button>
+            <button class="btn btn-sm" id="btn-preview-link" title="Inspect files inside a Real-Debrid link, archive, or magnet before downloading">Inspect Link Files</button>
             <label class="btn btn-sm btn-purple" style="margin:0">
               Upload .torrent
               <input id="file-torrent" type="file" accept=".torrent" style="display:none">
@@ -591,7 +591,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
   const DEMO = {
     status: {
       ok: true,
-      app: { name: "PS5 Real-Debrid Downloader", version: "1.1.1", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
+      app: { name: "PS5 Real-Debrid Downloader", version: "1.2.0", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
       system: { platform: "PS5", model: "CFI-2000 (PS5 Slim)", firmware: "14.42", fw_supported: true, lan_ip: "192.168.1.42", uptime_sec: 14820 },
       config: {
         has_api_key: true, rd_api_key: "RD7X••••••••K92M", default_path: "/data/downloads",
@@ -688,9 +688,32 @@ tr:hover td { background: rgba(255,255,255,0.025); }
     if (path === "/api/rd/unrestrict") {
       return Promise.resolve({ ok: true, filename: "Demo_Archive_Pack.rar", filesize: 4820000000, host: "1fichier.com", download: "https://cdn.download.real-debrid.com/d/DEMO/Demo_Archive_Pack.rar", is_archive: true });
     }
+    if (path === "/api/rd/peek") {
+      return Promise.resolve({
+        ok: true, kind: "file", filename: "Demo_Archive_Pack.rar", filesize: 4820000000,
+        host: "real-debrid.com", download: "https://cdn.download.real-debrid.com/d/DEMO/Demo_Archive_Pack.rar",
+        is_archive: true, peek_ok: true, partial: false, format: "RAR", count: 3, total_bytes: 4820000000,
+        entries: [
+          { pathname: "Game_Main_v1.00.pkg", size: 4800000000, is_dir: false, encrypted: false },
+          { pathname: "DLC_Pack/Bonus_DLC_01.pkg", size: 12000000, is_dir: false, encrypted: false },
+          { pathname: "DLC_Pack/Bonus_DLC_02.pkg", size: 8000000, is_dir: false, encrypted: false }
+        ]
+      });
+    }
+    if (path.startsWith("/api/rd/torrents/info")) {
+      return Promise.resolve({
+        ok: true, kind: "torrent", id: "TOR1", filename: "OpenSource_4K_Demo_Reel_2026.7z", status: "downloaded",
+        bytes: 8920000000, progress: 100, links: ["https://real-debrid.com/d/TOR1FILE"],
+        files: [
+          { id: 1, path: "/DemoReel/Main_4K_HDR.mkv", bytes: 8400000000, selected: true },
+          { id: 2, path: "/DemoReel/Subtitles/en.srt", bytes: 120000, selected: true },
+          { id: 3, path: "/DemoReel/Extras/BehindTheScenes.mp4", bytes: 519880000, selected: true }
+        ]
+      });
+    }
     if (path === "/api/storage/sha256") return Promise.resolve({ ok: true, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
     if (path === "/api/storage/pkg_inspect") return Promise.resolve({ ok: true, format: "PS5 PKG", content_id: "HB0001-PPSA99999_00-SAMPLEHOMEBREW01", title_id: "PPSA99999", file_size: 325000000 });
-    if (path === "/api/update/check") return Promise.resolve({ ok: true, current: "1.1.1", latest: "1.1.1", update_available: false, url: "https://github.com/guygrinberger/PS5-RealDebrid-Downloader/releases" });
+    if (path === "/api/update/check") return Promise.resolve({ ok: true, current: "1.2.0", latest: "1.2.0", update_available: false, url: "https://github.com/guygrinberger/PS5-RealDebrid-Downloader/releases" });
     return Promise.resolve({ ok: true });
   }
 
@@ -1039,10 +1062,14 @@ tr:hover td { background: rgba(255,255,255,0.025); }
           <td><span class="badge b-gray">${esc(it.host)}</span></td>
           <td class="muted">${fmtBytes(it.filesize)}</td>
           <td class="row">
+            ${it.is_archive ? `<button class="btn btn-sm" data-peek-url="${esc(it.download || it.link)}">Inspect Files</button>` : ""}
             <button class="btn btn-sm btn-primary" data-send-url="${esc(it.download || it.link)}">Download to PS5</button>
             <button class="btn btn-sm btn-danger" data-del-rd-dl="${esc(it.id)}">Delete</button>
           </td>
         </tr>`).join("") + `</tbody></table></div>`;
+      $("cloud-body").querySelectorAll("[data-peek-url]").forEach((b) => {
+        b.onclick = () => inspectRemoteLink(b.dataset.peekUrl, false);
+      });
       $("cloud-body").querySelectorAll("[data-send-url]").forEach((b) => {
         b.onclick = () => queueLinks(b.dataset.sendUrl);
       });
@@ -1060,10 +1087,14 @@ tr:hover td { background: rgba(255,255,255,0.025); }
           <td><span class="badge ${it.status === "downloaded" ? "b-green" : "b-amber"}">${esc(it.status)} (${Math.round(it.progress || 0)}%)</span></td>
           <td class="muted">${fmtBytes(it.bytes)}</td>
           <td class="row">
+            <button class="btn btn-sm" data-inspect-tor="${esc(it.id)}">Inspect Files</button>
             ${(it.links && it.links.length) ? `<button class="btn btn-sm btn-primary" data-send-tor="${esc(it.links.join("\n"))}">Download (${it.links.length})</button>` : ""}
             <button class="btn btn-sm btn-danger" data-del-rd-tor="${esc(it.id)}">Delete</button>
           </td>
         </tr>`).join("") + `</tbody></table></div>`;
+      $("cloud-body").querySelectorAll("[data-inspect-tor]").forEach((b) => {
+        b.onclick = () => inspectCloudTorrent(b.dataset.inspectTor);
+      });
       $("cloud-body").querySelectorAll("[data-send-tor]").forEach((b) => {
         b.onclick = () => queueLinks(b.dataset.sendTor);
       });
@@ -1187,30 +1218,158 @@ tr:hover td { background: rgba(255,255,255,0.025); }
     if (!links) return toast("Paste at least one Real-Debrid or magnet link", "err");
     queueLinks(links).then(() => { $("dl-links").value = ""; $("preview-box").style.display = "none"; });
   };
-  $("btn-preview-link").onclick = async () => {
-    const first = $("dl-links").value.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-    if (!first) return toast("Paste a link first", "err");
+  function openRemoteArchiveModal(r, origLink) {
+    const rows = (r.entries || []).map((e) => `<tr><td class="mono" style="font-size:12px">${e.is_dir ? "📁" : "📄"} ${esc(e.pathname)} ${e.encrypted ? "🔒" : ""}</td><td style="white-space:nowrap">${e.is_dir ? "" : fmtBytes(e.size)}</td></tr>`).join("");
+    const fmtBadge = r.format ? `<span class="badge b-purple">${esc(r.format)}</span>` : "";
+    const partialNote = r.partial ? `<div class="muted" style="font-size:11.5px;margin-bottom:8px">Showing first ${r.count} entries discovered within fast header peek budget (no full download performed).</div>` : "";
+    openModal(`Remote Archive Contents (${r.count} entries · ${fmtBytes(r.total_bytes || r.filesize)})`, `
+      <div class="row-between" style="margin-bottom:10px;gap:8px">
+        <div>
+          <strong>${esc(r.filename)}</strong> ${fmtBadge} <span class="badge b-gray">${esc(r.host)}</span>
+          <div class="muted" style="font-size:12px">Archive size: ${fmtBytes(r.filesize)} · Uncompressed: ${fmtBytes(r.total_bytes)}</div>
+        </div>
+        <button class="btn btn-sm btn-primary" id="mp-dl-btn">Download to PS5</button>
+      </div>
+      ${partialNote}
+      <div class="table-wrap" style="max-height:380px"><table><thead><tr><th>File Inside Remote Archive</th><th>Size</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    $("mp-dl-btn").onclick = () => { closeModal(); queueLinks(r.download || origLink); };
+  }
+
+  function openTorrentFilesModal(t, isNew) {
+    const files = t.files || [];
+    const canPick = (t.status === "waiting_files_selection");
+    const totalBytes = files.reduce((a, f) => a + (Number(f.bytes) || 0), 0) || t.bytes || 0;
+    const rows = files.map((f) => `<tr>
+      ${canPick ? `<td style="width:28px"><input type="checkbox" class="tor-fchk" data-fid="${f.id}" data-fbytes="${f.bytes}" checked></td>` : `<td style="width:28px">${f.selected ? "✅" : "⬜"}</td>`}
+      <td class="mono" style="font-size:12px;word-break:break-all">${esc(f.path)}</td>
+      <td style="white-space:nowrap">${fmtBytes(f.bytes)}</td>
+    </tr>`).join("") || `<tr><td colspan="3" class="empty">Waiting for Real-Debrid torrent metadata (status: ${esc(t.status)})...</td></tr>`;
+
+    openModal(`Torrent Files (${files.length} files · ${fmtBytes(totalBytes)})`, `
+      <div class="row-between" style="margin-bottom:10px;gap:8px">
+        <div>
+          <strong>${esc(t.filename || t.id)}</strong> <span class="badge ${t.status === "downloaded" ? "b-green" : "b-amber"}">${esc(t.status)}</span>
+          <div id="tf-summary" class="muted" style="font-size:12px"></div>
+        </div>
+        ${canPick ? `<div class="row"><button class="btn btn-sm" id="tf-all">Select All</button><button class="btn btn-sm" id="tf-none">None</button></div>` : ""}
+      </div>
+      <div class="table-wrap" style="max-height:360px"><table><thead><tr><th></th><th>Path Inside Torrent</th><th>Size</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="row-between" style="margin-top:12px">
+        ${isNew ? `<button class="btn btn-sm btn-danger" id="tf-discard">Cancel &amp; Remove from RD</button>` : `<button class="btn btn-sm" id="tf-close">Close</button>`}
+        <div class="row">
+          ${canPick ? `<button class="btn btn-primary" id="tf-go">Download Selected to PS5</button>` :
+            (t.links && t.links.length) ? `<button class="btn btn-primary" id="tf-dl-links">Download to PS5 (${t.links.length})</button>` : ""}
+        </div>
+      </div>`);
+
+    const updateSummary = () => {
+      if (!canPick) {
+        const sel = files.filter((f) => f.selected);
+        const sb = sel.reduce((a, f) => a + (Number(f.bytes) || 0), 0);
+        $("tf-summary").textContent = sel.length ? `${sel.length}/${files.length} files selected (${fmtBytes(sb)})` : `${files.length} files (${fmtBytes(totalBytes)})`;
+        return;
+      }
+      const chks = [...document.querySelectorAll(".tor-fchk:checked")];
+      const sb = chks.reduce((a, c) => a + (Number(c.dataset.fbytes) || 0), 0);
+      $("tf-summary").textContent = `Selected: ${chks.length}/${files.length} files (${fmtBytes(sb)})`;
+    };
+    updateSummary();
+    document.querySelectorAll(".tor-fchk").forEach((c) => { c.onchange = updateSummary; });
+    if ($("tf-all")) $("tf-all").onclick = () => { document.querySelectorAll(".tor-fchk").forEach((c) => { c.checked = true; }); updateSummary(); };
+    if ($("tf-none")) $("tf-none").onclick = () => { document.querySelectorAll(".tor-fchk").forEach((c) => { c.checked = false; }); updateSummary(); };
+    if ($("tf-close")) $("tf-close").onclick = closeModal;
+    if ($("tf-discard")) {
+      $("tf-discard").onclick = async () => {
+        try { await api("/api/rd/torrents/delete", { method: "POST", json: { id: t.id } }); toast("Removed from Real-Debrid cloud"); }
+        catch (e) { toast(e.message, "err"); }
+        closeModal();
+      };
+    }
+    if ($("tf-dl-links")) {
+      $("tf-dl-links").onclick = () => { closeModal(); queueLinks(t.links.join("\n")); };
+    }
+    if ($("tf-go")) {
+      $("tf-go").onclick = async () => {
+        const ids = [...document.querySelectorAll(".tor-fchk:checked")].map((c) => c.dataset.fid);
+        if (!ids.length) return toast("Select at least one file to download", "err");
+        const dest = $("dl-dest").value.trim() || "/data/downloads";
+        const cVal = parseInt($("opt-conns").value, 10);
+        try {
+          await api("/api/rd/torrents/select", { method: "POST", json: {
+            id: t.id, files: ids.join(","), filename: t.filename || "", queue: true,
+            dest_dir: dest, auto_extract: $("opt-extract").checked,
+            extract_subfolder: $("opt-subfolder").checked,
+            delete_after_extract: $("opt-del-arc").checked,
+            password: $("opt-password").value,
+            connections: Number.isFinite(cVal) ? cVal : -1
+          }});
+          closeModal();
+          toast(`Queued ${ids.length} selected file(s) → ${dest}`);
+          $("dl-links").value = "";
+          switchTab("download");
+          pollStatus();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    }
+  }
+
+  async function inspectRemoteLink(link, fromInput) {
+    toast("Inspecting remote link contents...");
     try {
-      const r = await api("/api/rd/unrestrict", { method: "POST", json: { link: first, password: $("opt-password").value } });
-      $("preview-box").style.display = "block";
-      $("preview-box").innerHTML = `<strong>Resolved:</strong> ${esc(r.filename)} · <strong>${fmtBytes(r.filesize)}</strong> · <span class="badge b-gray">${esc(r.host)}</span> ${r.is_archive ? `<span class="badge b-purple">Archive (Auto-Extract Ready)</span>` : ""}`;
+      const r = await api("/api/rd/peek", { method: "POST", json: {
+        link, password: $("opt-password").value, bypass_rd: fromInput ? $("opt-bypass").checked : false
+      }});
+      if (r.kind === "torrent") {
+        openTorrentFilesModal(r, true);
+        return;
+      }
+      if (r.kind === "folder") {
+        const rows = (r.links || []).map((u, i) => `<tr><td>${i + 1}</td><td class="mono" style="font-size:12px;word-break:break-all">${esc(u)}</td></tr>`).join("");
+        openModal(`Folder Links (${r.count} items)`, `
+          <div class="row-between" style="margin-bottom:10px">
+            <span class="muted">Real-Debrid expanded ${r.count} file link(s)</span>
+            <button class="btn btn-sm btn-primary" id="mf-dl-all">Download All to PS5</button>
+          </div>
+          <div class="table-wrap" style="max-height:360px"><table><thead><tr><th>#</th><th>Link</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+        $("mf-dl-all").onclick = () => { closeModal(); queueLinks((r.links || []).join("\n")); };
+        return;
+      }
+      if (fromInput) {
+        $("preview-box").style.display = "block";
+        $("preview-box").innerHTML = `<strong>Resolved:</strong> ${esc(r.filename)} · <strong>${fmtBytes(r.filesize)}</strong> · <span class="badge b-gray">${esc(r.host)}</span> ${r.is_archive ? `<span class="badge b-purple">${esc(r.format || "Archive")}</span>` : ""} ${r.peek_ok ? `<button class="btn btn-sm" id="btn-reopen-peek" style="margin-left:8px">View ${r.count} Files Inside</button>` : (r.peek_error ? `<div class="muted" style="font-size:11.5px;margin-top:4px">${esc(r.peek_error)}</div>` : "")}`;
+        if ($("btn-reopen-peek")) $("btn-reopen-peek").onclick = () => openRemoteArchiveModal(r, link);
+      }
+      if (r.peek_ok) {
+        openRemoteArchiveModal(r, link);
+      } else if (!fromInput) {
+        toast(r.peek_error || "Remote archive contents could not be peeked (compressed/solid)", "err");
+      }
     } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function inspectCloudTorrent(tid) {
+    toast("Loading Real-Debrid torrent file list...");
+    try {
+      const r = await api(`/api/rd/torrents/info?id=${encodeURIComponent(tid)}`);
+      openTorrentFilesModal(r, false);
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  $("btn-preview-link").onclick = () => {
+    const first = $("dl-links").value.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (!first) return toast("Paste a link or magnet first", "err");
+    inspectRemoteLink(first, true);
   };
   $("file-torrent").onchange = async (ev) => {
     const file = ev.target.files?.[0];
     if (!file) return;
+    toast(`Inspecting ${file.name} on Real-Debrid...`);
     try {
       const buf = await file.arrayBuffer();
-      const qs = new URLSearchParams({
-        dest_dir: $("dl-dest").value.trim(),
-        auto_extract: $("opt-extract").checked ? "1" : "0",
-        extract_subfolder: $("opt-subfolder").checked ? "1" : "0",
-        delete_after_extract: $("opt-del-arc").checked ? "1" : "0",
-        name: file.name
+      const r = await api(`/api/rd/torrents/preview_upload?name=${encodeURIComponent(file.name)}`, {
+        method: "POST", body: buf, headers: { "Content-Type": "application/x-bittorrent" }
       });
-      await api(`/api/downloads/torrent?${qs}`, { method: "POST", body: buf, headers: { "Content-Type": "application/x-bittorrent" } });
-      toast(`Uploaded ${file.name} to Real-Debrid!`);
-      pollStatus();
+      openTorrentFilesModal(r, true);
     } catch (e) { toast(e.message, "err"); }
     ev.target.value = "";
   };

@@ -82,7 +82,9 @@
   - Already-unrestricted Real-Debrid CDN links (`*.download.real-debrid.com`, `*.rdeb.io`)
   - **`magnet:?` links** & **`.torrent` file uploads** (automatically added to Real-Debrid cloud, files selected, polled until cached/downloaded, and queued straight to your PS5 disk!)
   - Optional **Direct HTTP (Skip RD)** toggle for plain direct URLs.
-- **Unrestrict Preview**: Inspect the resolved filename, file size, hoster, and archive detection *before* committing disk space.
+- **Pre-Download File Inspection & Selective Torrent Picker (`Inspect Link Files`)**:
+  - **Remote Archive Peek (HTTP `Range`)**: Peek inside any remote `.rar` (RAR4/RAR5), `.zip`, or `.7z` Real-Debrid link before downloading — fetches only a few KB of headers to show every file & exact size inside a 200 GB archive in ~1 second!
+  - **Torrent & Magnet Selective File Picker**: Inspect every file & size inside any `magnet:?`, uploaded `.torrent`, or **My RD Torrents** entry and check/uncheck exactly which files you want to download (just like Real-Debrid's website).
 - **Real-Debrid Cloud Browser**: Browse, search, download to PS5, or delete items from both **My RD Downloads** and **My RD Torrents** right inside the web UI.
 
 ### 2. Blazing-Fast Gigabit Multi-Connection Downloader

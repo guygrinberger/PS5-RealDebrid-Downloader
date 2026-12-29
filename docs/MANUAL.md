@@ -47,7 +47,9 @@ PS5 Real-Debrid Downloader automatically scans all genuine mounted storage parti
 ## 4. Downloading Links, Magnets & `.torrent` Files
 
 - **Multiple Links at Once**: Paste one URL per line into the **Paste Real-Debrid Links** box — all links are queued together.
-- **Unrestrict Preview**: Click **Unrestrict Preview** to resolve the first pasted link and verify the exact filename, file size, and archive badge before downloading.
+- **Inspect Link Files (Before Downloading!)**: Click **Inspect Link Files** to check what's inside a link *before* committing disk space or bandwidth:
+  - For `.rar` / `.zip` / `.7z` Real-Debrid links, performs a fast **remote HTTP `Range:` header peek** (downloading only a few KB) to list every file & size inside even a 200 GB remote archive!
+  - For `magnet:?` links, uploaded `.torrent` files, or torrents in **Real-Debrid Cloud → My RD Torrents**, opens an interactive **Torrent File Picker** with checkboxes so you can pick only the files you want (or cancel & remove from RD cloud).
 - **Magnet Links**: Paste any `magnet:?xt=...` URI. The console submits it to Real-Debrid, selects all files, waits for Real-Debrid cloud caching/download, and automatically pulls the resulting files to your PS5 disk.
 - **`.torrent` Upload**: Click **Upload .torrent** to send a `.torrent` file directly from your phone or PC straight into Real-Debrid and download the result onto your console.
 - **Real-Debrid Cloud Tab**: Access your existing **My RD Downloads** and **My RD Torrents** directly without copy-pasting links.

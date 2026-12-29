@@ -73,8 +73,8 @@ $(T)/test_config: tests/test_config.c src/config.c src/log.c src/util.c src/conf
 $(T)/test_realdebrid: tests/test_realdebrid.c src/realdebrid.c src/http_client.c src/log.c src/util.c | $(T)
 	$(HOSTCC) $(HOSTCFLAGS) $(ASANFLAGS) -o $@ tests/test_realdebrid.c src/realdebrid.c src/http_client.c src/log.c src/util.c $(HOST_LIBS)
 
-$(T)/test_extractor: tests/test_extractor.c src/extractor.c src/storage.c src/config.c src/platform.c src/log.c src/util.c | $(T)
-	$(HOSTCC) $(HOSTCFLAGS) $(ASANFLAGS) -o $@ tests/test_extractor.c src/extractor.c src/storage.c src/config.c src/platform.c src/log.c src/util.c $(HOST_LIBS)
+$(T)/test_extractor: tests/test_extractor.c src/extractor.c src/http_client.c src/storage.c src/config.c src/platform.c src/log.c src/util.c | $(T)
+	$(HOSTCC) $(HOSTCFLAGS) $(ASANFLAGS) -o $@ tests/test_extractor.c src/extractor.c src/http_client.c src/storage.c src/config.c src/platform.c src/log.c src/util.c $(HOST_LIBS)
 
 $(T)/test_downloader: tests/test_downloader.c src/downloader.c src/extractor.c src/realdebrid.c src/http_client.c src/storage.c src/config.c src/platform.c src/log.c src/util.c | $(T)
 	$(HOSTCC) $(HOSTCFLAGS) $(ASANFLAGS) -o $@ tests/test_downloader.c src/downloader.c src/extractor.c src/realdebrid.c src/http_client.c src/storage.c src/config.c src/platform.c src/log.c src/util.c $(HOST_LIBS)

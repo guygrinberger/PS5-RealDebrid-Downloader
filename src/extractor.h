@@ -48,6 +48,13 @@ int  extractor_list_entries(const char *archive_path, const char *password,
                             archive_entry_info_t **out_entries, size_t *out_count,
                             uint64_t *out_total_bytes, char *err, size_t err_cap);
 
+/* Remote-peek archive entries over HTTP Range requests (downloads only headers, <4 MiB). */
+int  extractor_list_remote_url(const char *url, const char *doh_url, const char *password,
+                               archive_entry_info_t **out_entries, size_t *out_count,
+                               uint64_t *out_total_bytes, int *out_partial,
+                               char *out_format, size_t format_cap,
+                               char *err, size_t err_cap);
+
 /* Enqueues a background extraction job. Returns job ID (> 0) or -1 on error. */
 int  extractor_enqueue(const char *archive_path, const char *dest_dir,
                        const char *password, int create_subfolder, int delete_source,

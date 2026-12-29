@@ -35,6 +35,13 @@ typedef struct {
 #define RD_MAX_TORRENT_LINKS 64
 
 typedef struct {
+    int      id;
+    char     path[512];
+    uint64_t bytes;
+    int      selected;
+} rd_torrent_file_t;
+
+typedef struct {
     char     id[64];
     char     filename[512];
     char     hash[64];
@@ -77,6 +84,11 @@ int rd_list_torrents(const char *api_key, const char *doh_url, int limit,
 int rd_torrent_info(const char *api_key, const char *doh_url,
                     const char *id, rd_torrent_t *out,
                     char *err, size_t err_cap);
+
+int rd_torrent_info_full(const char *api_key, const char *doh_url,
+                         const char *id, rd_torrent_t *out,
+                         rd_torrent_file_t **out_files, size_t *out_num_files,
+                         char *err, size_t err_cap);
 
 int rd_add_magnet(const char *api_key, const char *doh_url,
                   const char *magnet, char *out_id, size_t id_cap,

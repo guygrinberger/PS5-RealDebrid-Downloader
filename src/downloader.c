@@ -1845,9 +1845,12 @@ int downloader_add_batch(const char *multiline_urls, const dl_add_opts_t *opts,
     return added;
 }
 
-int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
-                                const char *display_name, const dl_add_opts_t *opts,
-                                char *err, size_t err_cap) {
+int downloader_add_existing_torrent(const char *rd_torrent_id, const char *display_name,
+                                    const dl_add_opts_t *opts, char *err, size_t err_cap) {
+    if (!rd_torrent_id || !rd_torrent_id[0]) {
+        str_copy(err, err_cap, "missing Real-Debrid torrent ID");
+        return -1;
+    }
     app_config_t *cfg = config_dup();
     if (!cfg) { str_copy(err, err_cap, "out of memory"); return -1; }
     const char *dest = (opts && opts->dest_dir[0]) ? opts->dest_dir : cfg->default_path;
@@ -1855,13 +1858,6 @@ int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
     if (storage_resolve_target(dest, validated, sizeof(validated)) != 0) {
         free(cfg);
         str_copy(err, err_cap, "selected Sony disk path is outside allowed storage");
-        return -1;
-    }
-
-    char tid[64];
-    if (rd_add_torrent(cfg->rd_api_key, cfg->doh_url, torrent_bytes, torrent_len,
-                       tid, sizeof(tid), err, err_cap) != 0) {
-        free(cfg);
         return -1;
     }
 
@@ -1878,11 +1874,11 @@ int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
     s->id         = g_next_id++;
     s->state      = DL_QUEUED;
     s->created_at = now_sec();
-    str_copy(s->rd_torrent_id, sizeof(s->rd_torrent_id), tid);
-    snprintf(s->input_url, sizeof(s->input_url), "rd-torrent://%s", tid);
+    str_copy(s->rd_torrent_id, sizeof(s->rd_torrent_id), rd_torrent_id);
+    snprintf(s->input_url, sizeof(s->input_url), "rd-torrent://%s", rd_torrent_id);
     if (display_name && display_name[0]) sanitize_filename(display_name, s->filename, sizeof(s->filename));
     str_copy(s->host, sizeof(s->host), "real-debrid.com");
-    str_copy(s->status_detail, sizeof(s->status_detail), "torrent uploaded to Real-Debrid");
+    str_copy(s->status_detail, sizeof(s->status_detail), "waiting for Real-Debrid cloud");
     init_slot_opts(s, opts, cfg);
     str_copy(s->dest_dir, sizeof(s->dest_dir), validated);
     int id = s->id;
@@ -1890,8 +1886,23 @@ int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
     pthread_mutex_unlock(&g_dl_mx);
 
     free(cfg);
-    log_info("dl #%d queued torrent %s -> %s", id, tid, validated);
+    log_info("dl #%d queued existing RD torrent %s -> %s", id, rd_torrent_id, validated);
     return id;
+}
+
+int downloader_add_torrent_file(const void *torrent_bytes, size_t torrent_len,
+                                const char *display_name, const dl_add_opts_t *opts,
+                                char *err, size_t err_cap) {
+    app_config_t *cfg = config_dup();
+    if (!cfg) { str_copy(err, err_cap, "out of memory"); return -1; }
+    char tid[64];
+    if (rd_add_torrent(cfg->rd_api_key, cfg->doh_url, torrent_bytes, torrent_len,
+                       tid, sizeof(tid), err, err_cap) != 0) {
+        free(cfg);
+        return -1;
+    }
+    free(cfg);
+    return downloader_add_existing_torrent(tid, display_name, opts, err, err_cap);
 }
 
 static dl_slot_t *find_slot_locked(int id) {

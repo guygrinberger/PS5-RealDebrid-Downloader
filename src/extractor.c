@@ -3,6 +3,7 @@
 #endif
 #include "extractor.h"
 #include "config.h"
+#include "http_client.h"
 #include "log.h"
 #include "platform.h"
 #include "storage.h"
@@ -10,6 +11,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -66,22 +68,11 @@ static const char *entry_name_utf8(struct archive_entry *entry) {
     return pn;
 }
 
-static struct archive *open_archive_reader(const char *path, const char *password,
-                                           const app_config_t *cfg) {
-    struct archive *a = archive_read_new();
-    if (!a) return NULL;
-
+static void pin_archive_format_by_magic(struct archive *a, const uint8_t *magic, ssize_t mn) {
     /* Pin archive format by magic bytes at offset 0!
      * Critical: libarchive's seekable ZIP bidder scans the tail of the file for PK\x05\x06
-     * and can outbid RAR4/RAR5/7z/TAR if a stored archive happens to contain a .zip near EOF. */
-    uint8_t magic[512];
-    ssize_t mn = 0;
-    int mfd = open(path, O_RDONLY);
-    if (mfd >= 0) {
-        mn = read(mfd, magic, sizeof(magic));
-        close(mfd);
-    }
-
+     * and can outbid RAR4/RAR5/7z/TAR if a stored archive happens to contain a .zip or PS5 PKG
+     * with an embedded PlayGo ZIP near EOF. */
     if (mn >= 8 && memcmp(magic, "Rar!\x1a\x07\x01\x00", 8) == 0) {
         archive_read_support_format_rar5(a);
     } else if (mn >= 7 && memcmp(magic, "Rar!\x1a\x07\x00", 7) == 0) {
@@ -99,7 +90,11 @@ static struct archive *open_archive_reader(const char *path, const char *passwor
         archive_read_support_filter_all(a);
         archive_read_support_format_all(a);
     }
+    /* Prefer UTF-8 header decoding when supported (helps non-ASCII names under C locale). */
+    (void)archive_read_set_option(a, NULL, "hdrcharset", "UTF-8");
+}
 
+static void add_passphrases(struct archive *a, const char *password, const app_config_t *cfg) {
     if (password && password[0]) {
         archive_read_add_passphrase(a, password);
     }
@@ -110,6 +105,22 @@ static struct archive *open_archive_reader(const char *path, const char *passwor
             }
         }
     }
+}
+
+static struct archive *open_archive_reader(const char *path, const char *password,
+                                           const app_config_t *cfg) {
+    struct archive *a = archive_read_new();
+    if (!a) return NULL;
+
+    uint8_t magic[512];
+    ssize_t mn = 0;
+    int mfd = open(path, O_RDONLY);
+    if (mfd >= 0) {
+        mn = read(mfd, magic, sizeof(magic));
+        close(mfd);
+    }
+    pin_archive_format_by_magic(a, magic, mn);
+    add_passphrases(a, password, cfg);
 
     if (archive_read_open_filename(a, path, EXT_IO_BUF) != ARCHIVE_OK) {
         archive_read_free(a);
@@ -152,11 +163,12 @@ int extractor_list_entries(const char *archive_path, const char *password,
     int r;
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
         int is_dir  = (archive_entry_filetype(entry) == AE_IFDIR) ? 1 : 0;
+        const char *pn = entry_name_utf8(entry);
         int64_t sz  = archive_entry_size(entry);
         uint64_t us = (!is_dir && sz > 0) ? (uint64_t)sz : 0;
         total += us;
 
-        if (len < 4096) {
+        if (!(is_dir && (!pn || !pn[0])) && len < 4096) {
             if (len == cap) {
                 cap *= 2;
                 if (cap > 4096) cap = 4096;
@@ -166,8 +178,11 @@ int extractor_list_entries(const char *archive_path, const char *password,
             }
             archive_entry_info_t *it = &list[len++];
             memset(it, 0, sizeof(*it));
-            const char *pn = entry_name_utf8(entry);
-            str_copy(it->pathname, sizeof(it->pathname), pn ? pn : "");
+            if (pn && pn[0]) {
+                str_copy(it->pathname, sizeof(it->pathname), pn);
+            } else {
+                snprintf(it->pathname, sizeof(it->pathname), "entry_%zu", len);
+            }
             it->is_dir    = is_dir;
             it->size      = us;
             it->encrypted = archive_entry_is_encrypted(entry) ? 1 : 0;
@@ -193,6 +208,278 @@ int extractor_list_entries(const char *archive_path, const char *password,
     }
 
     archive_read_free(a);
+    *out_entries = list;
+    *out_count   = len;
+    if (out_total_bytes) *out_total_bytes = total;
+    return 0;
+}
+
+/* ---- Remote HTTP Range archive header peek (lists 200 GB archives using <4 MiB!) ---- */
+
+#define REMOTE_CACHE_SZ    (64 * 1024)
+#define REMOTE_MAX_BYTES   (4 * 1024 * 1024)
+#define REMOTE_MAX_REQS    64
+
+typedef struct {
+    CURL    *curl;
+    char     url[2048];
+    char     doh_url[256];
+    int64_t  file_size;
+    int64_t  pos;
+    uint8_t  cache[REMOTE_CACHE_SZ];
+    int64_t  cache_off;
+    size_t   cache_len;
+    size_t   total_fetched;
+    int      num_reqs;
+    int      budget_hit;
+    char     err[256];
+} remote_arc_ctx_t;
+
+static size_t remote_curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    remote_arc_ctx_t *rc = (remote_arc_ctx_t *)userdata;
+    size_t n = size * nmemb;
+    if (rc->cache_len >= REMOTE_CACHE_SZ) return 0;
+    size_t take = n;
+    if (rc->cache_len + take > REMOTE_CACHE_SZ) take = REMOTE_CACHE_SZ - rc->cache_len;
+    memcpy(rc->cache + rc->cache_len, ptr, take);
+    rc->cache_len += take;
+    return take;
+}
+
+static ssize_t remote_fetch_at(remote_arc_ctx_t *rc, int64_t start, size_t want_len) {
+    if (start < 0 || start >= rc->file_size) return 0;
+    if (rc->num_reqs >= REMOTE_MAX_REQS || rc->total_fetched >= REMOTE_MAX_BYTES) {
+        rc->budget_hit = 1;
+        return -1;
+    }
+    if (want_len > REMOTE_CACHE_SZ) want_len = REMOTE_CACHE_SZ;
+    int64_t end = start + (int64_t)want_len - 1;
+    if (end >= rc->file_size) end = rc->file_size - 1;
+
+    char rng[96];
+    snprintf(rng, sizeof(rng), "%lld-%lld", (long long)start, (long long)end);
+    rc->cache_off = start;
+    rc->cache_len = 0;
+
+    curl_easy_setopt(rc->curl, CURLOPT_RANGE, rng);
+    CURLcode res = curl_easy_perform(rc->curl);
+    long code = 0;
+    curl_easy_getinfo(rc->curl, CURLINFO_RESPONSE_CODE, &code);
+    rc->num_reqs++;
+    rc->total_fetched += rc->cache_len;
+
+    if ((res != CURLE_OK && res != CURLE_WRITE_ERROR) ||
+        (code != 206 && !(start == 0 && code == 200)) || rc->cache_len == 0) {
+        snprintf(rc->err, sizeof(rc->err), "remote range read failed (HTTP %ld, %s)",
+                 code, curl_easy_strerror(res));
+        return -1;
+    }
+    return (ssize_t)rc->cache_len;
+}
+
+static la_ssize_t remote_read_cb(struct archive *a, void *client_data, const void **buff) {
+    (void)a;
+    remote_arc_ctx_t *rc = (remote_arc_ctx_t *)client_data;
+    if (rc->pos < 0 || rc->pos >= rc->file_size) {
+        *buff = NULL;
+        return 0;
+    }
+    if (rc->cache_len > 0 && rc->pos >= rc->cache_off &&
+        rc->pos < rc->cache_off + (int64_t)rc->cache_len) {
+        size_t idx   = (size_t)(rc->pos - rc->cache_off);
+        size_t avail = rc->cache_len - idx;
+        *buff = rc->cache + idx;
+        rc->pos += (int64_t)avail;
+        return (la_ssize_t)avail;
+    }
+    ssize_t got = remote_fetch_at(rc, rc->pos, REMOTE_CACHE_SZ);
+    if (got <= 0) {
+        *buff = NULL;
+        return got < 0 ? -1 : 0;
+    }
+    *buff = rc->cache;
+    rc->pos += (int64_t)got;
+    return (la_ssize_t)got;
+}
+
+static la_int64_t remote_skip_cb(struct archive *a, void *client_data, la_int64_t request) {
+    (void)a;
+    remote_arc_ctx_t *rc = (remote_arc_ctx_t *)client_data;
+    if (request <= 0 || rc->pos >= rc->file_size) return 0;
+    int64_t max_skip = rc->file_size - rc->pos;
+    la_int64_t actual = request > max_skip ? max_skip : request;
+    rc->pos += actual;
+    return actual;
+}
+
+static la_int64_t remote_seek_cb(struct archive *a, void *client_data, la_int64_t offset, int whence) {
+    (void)a;
+    remote_arc_ctx_t *rc = (remote_arc_ctx_t *)client_data;
+    int64_t np;
+    switch (whence) {
+        case SEEK_SET: np = offset; break;
+        case SEEK_CUR: np = rc->pos + offset; break;
+        case SEEK_END: np = rc->file_size + offset; break;
+        default:       return ARCHIVE_FATAL;
+    }
+    if (np < 0) return ARCHIVE_FATAL;
+    if (np > rc->file_size) np = rc->file_size;
+    rc->pos = np;
+    return np;
+}
+
+int extractor_list_remote_url(const char *url, const char *doh_url, const char *password,
+                              archive_entry_info_t **out_entries, size_t *out_count,
+                              uint64_t *out_total_bytes, int *out_partial,
+                              char *out_format, size_t format_cap,
+                              char *err, size_t err_cap) {
+    *out_entries = NULL;
+    *out_count   = 0;
+    if (out_total_bytes) *out_total_bytes = 0;
+    if (out_partial) *out_partial = 0;
+    if (out_format && format_cap) out_format[0] = '\0';
+
+    http_probe_t *probe = calloc(1, sizeof(*probe));
+    remote_arc_ctx_t *rc = calloc(1, sizeof(*rc));
+    if (!probe || !rc) {
+        free(probe); free(rc);
+        str_copy(err, err_cap, "out of memory");
+        return -1;
+    }
+
+    if (http_probe_url(url, doh_url, probe) != 0 || !probe->accept_ranges || probe->content_length <= 0) {
+        str_copy(err, err_cap, "server does not support HTTP Range requests for remote archive preview");
+        free(probe); free(rc);
+        return -1;
+    }
+
+    str_copy(rc->url, sizeof(rc->url), probe->final_url[0] ? probe->final_url : url);
+    str_copy(rc->doh_url, sizeof(rc->doh_url), doh_url ? doh_url : "");
+    rc->file_size = probe->content_length;
+    free(probe);
+
+    rc->curl = curl_easy_init();
+    if (!rc->curl) {
+        free(rc);
+        str_copy(err, err_cap, "curl_easy_init failed");
+        return -1;
+    }
+    http_apply_common(rc->curl, rc->url, rc->doh_url);
+    curl_easy_setopt(rc->curl, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(rc->curl, CURLOPT_WRITEFUNCTION, remote_curl_write_cb);
+    curl_easy_setopt(rc->curl, CURLOPT_WRITEDATA, rc);
+
+    /* Prime cache with first 64 KiB (also gives us magic bytes at offset 0!) */
+    ssize_t first = remote_fetch_at(rc, 0, REMOTE_CACHE_SZ);
+    if (first < 4) {
+        str_copy(err, err_cap, rc->err[0] ? rc->err : "could not read remote archive header");
+        curl_easy_cleanup(rc->curl);
+        free(rc);
+        return -1;
+    }
+
+    struct archive *a = archive_read_new();
+    if (!a) {
+        curl_easy_cleanup(rc->curl);
+        free(rc);
+        str_copy(err, err_cap, "out of memory");
+        return -1;
+    }
+
+    pin_archive_format_by_magic(a, rc->cache, first > 512 ? 512 : first);
+    app_config_t *cfg = config_dup();
+    add_passphrases(a, password, cfg);
+    free(cfg);
+
+    archive_read_set_read_callback(a, remote_read_cb);
+    archive_read_set_skip_callback(a, remote_skip_cb);
+    archive_read_set_seek_callback(a, remote_seek_cb);
+    archive_read_set_callback_data(a, rc);
+
+    if (archive_read_open1(a) != ARCHIVE_OK) {
+        const char *emsg = archive_error_string(a);
+        str_copy(err, err_cap, emsg ? emsg : "unsupported or non-seekable remote archive");
+        archive_read_free(a);
+        curl_easy_cleanup(rc->curl);
+        free(rc);
+        return -1;
+    }
+
+    size_t cap = 64, len = 0;
+    archive_entry_info_t *list = calloc(cap, sizeof(*list));
+    if (!list) {
+        archive_read_free(a);
+        curl_easy_cleanup(rc->curl);
+        free(rc);
+        str_copy(err, err_cap, "out of memory");
+        return -1;
+    }
+
+    uint64_t total = 0;
+    struct archive_entry *entry = NULL;
+    int r;
+    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
+        if (out_format && format_cap && !out_format[0]) {
+            const char *fn = archive_format_name(a);
+            if (fn) str_copy(out_format, format_cap, fn);
+        }
+        int is_dir  = (archive_entry_filetype(entry) == AE_IFDIR) ? 1 : 0;
+        const char *pn = entry_name_utf8(entry);
+        int64_t sz  = archive_entry_size(entry);
+        uint64_t us = (!is_dir && sz > 0) ? (uint64_t)sz : 0;
+        total += us;
+
+        if (!(is_dir && (!pn || !pn[0])) && len < 1000) {
+            if (len == cap) {
+                cap *= 2;
+                if (cap > 1000) cap = 1000;
+                archive_entry_info_t *nl = realloc(list, cap * sizeof(*nl));
+                if (!nl) {
+                    free(list);
+                    archive_read_free(a);
+                    curl_easy_cleanup(rc->curl);
+                    free(rc);
+                    return -1;
+                }
+                list = nl;
+            }
+            archive_entry_info_t *it = &list[len++];
+            memset(it, 0, sizeof(*it));
+            if (pn && pn[0]) str_copy(it->pathname, sizeof(it->pathname), pn);
+            else snprintf(it->pathname, sizeof(it->pathname), "entry_%zu", len);
+            it->is_dir    = is_dir;
+            it->size      = us;
+            it->encrypted = archive_entry_is_encrypted(entry) ? 1 : 0;
+        }
+        int sr = archive_read_data_skip(a);
+        if (sr != ARCHIVE_OK && sr != ARCHIVE_WARN) {
+            r = sr;
+            break;
+        }
+    }
+
+    if (out_partial && (rc->budget_hit || (r != ARCHIVE_EOF && len > 0))) {
+        *out_partial = 1;
+    }
+
+    if (r != ARCHIVE_EOF && len == 0) {
+        const char *emsg = archive_error_string(a);
+        str_copy(err, err_cap, emsg ? emsg : (rc->err[0] ? rc->err : "could not peek remote archive (compressed/solid or unsupported)"));
+        free(list);
+        archive_read_free(a);
+        curl_easy_cleanup(rc->curl);
+        free(rc);
+        return -1;
+    }
+
+    log_info("extract: remote peek ok (%s, %zu entries, %llu bytes, %d Range reqs, %zu KB fetched%s)",
+             (out_format && out_format[0]) ? out_format : "archive",
+             len, (unsigned long long)total, rc->num_reqs, rc->total_fetched / 1024,
+             (out_partial && *out_partial) ? ", partial" : "");
+
+    archive_read_free(a);
+    curl_easy_cleanup(rc->curl);
+    free(rc);
     *out_entries = list;
     *out_count   = len;
     if (out_total_bytes) *out_total_bytes = total;
@@ -352,22 +639,35 @@ static void run_extraction_job(int idx) {
 
     int r;
     int64_t last_prog_ms = t_start;
+    int unnamed_seq = 0;
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
         if (g_cancel_flags[idx] || !g_running) {
             cancelled = 1;
             break;
         }
+        mode_t ftype = archive_entry_filetype(entry);
         const char *pn = entry_name_utf8(entry);
-        if (!extractor_entry_path_safe(pn)) {
-            snprintf(err_msg, sizeof(err_msg), "blocked unsafe path traversal entry: %s", pn ? pn : "(null)");
-            failed = 1;
-            break;
-        }
-
-        /* Normalize backslashes to forward slashes */
         char rel[512];
-        str_copy(rel, sizeof(rel), pn);
-        for (char *q = rel; *q; q++) if (*q == '\\') *q = '/';
+        if (!pn || !pn[0]) {
+            /* Skip empty/non-ASCII-fallback directory headers cleanly instead of aborting! */
+            if (ftype == AE_IFDIR) {
+                continue;
+            }
+            if (ftype != AE_IFREG) {
+                archive_read_data_skip(a);
+                continue;
+            }
+            snprintf(rel, sizeof(rel), "unnamed_file_%d.bin", ++unnamed_seq);
+        } else {
+            if (!extractor_entry_path_safe(pn)) {
+                snprintf(err_msg, sizeof(err_msg), "blocked unsafe path traversal entry: %s", pn);
+                failed = 1;
+                break;
+            }
+            /* Normalize backslashes to forward slashes */
+            str_copy(rel, sizeof(rel), pn);
+            for (char *q = rel; *q; q++) if (*q == '\\') *q = '/';
+        }
 
         int n = snprintf(out_path, STORAGE_PATH_MAX, "%s/%s", validated_dest, rel);
         if (n < 0 || (size_t)n >= STORAGE_PATH_MAX) {
@@ -376,7 +676,6 @@ static void run_extraction_job(int idx) {
             break;
         }
 
-        mode_t ftype = archive_entry_filetype(entry);
         if (ftype == AE_IFDIR) {
             mkdir_p(out_path);
             continue;

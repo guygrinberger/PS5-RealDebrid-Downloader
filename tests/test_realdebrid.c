@@ -54,7 +54,7 @@ static void *mock_rd_thread(void *arg) {
         } else if (strstr(req, "POST /rest/1.0/torrents/selectFiles/T99 ")) {
             reply_http(c, "204 No Content", "");
         } else if (strstr(req, "GET /rest/1.0/torrents/info/T99 ")) {
-            reply_http(c, "200 OK", "{\"id\":\"T99\",\"filename\":\"Pack.rar\",\"bytes\":999,\"progress\":100,\"status\":\"downloaded\",\"links\":[\"https://real-debrid.com/d/T99A\"]}");
+            reply_http(c, "200 OK", "{\"id\":\"T99\",\"filename\":\"Pack.rar\",\"bytes\":999,\"progress\":100,\"status\":\"downloaded\",\"links\":[\"https://real-debrid.com/d/T99A\"],\"files\":[{\"id\":1,\"path\":\"/Main/game.pkg\",\"bytes\":900,\"selected\":1},{\"id\":2,\"path\":\"/Extras/readme.txt\",\"bytes\":99,\"selected\":0}]}");
         } else if (strstr(req, "GET /rest/1.0/torrents")) {
             reply_http(c, "200 OK", "[{\"id\":\"T99\",\"filename\":\"Pack.rar\",\"bytes\":999,\"progress\":100,\"status\":\"downloaded\",\"links\":[\"https://real-debrid.com/d/T99A\"]}]");
         } else {
@@ -129,8 +129,15 @@ int main(void) {
     assert(rd_select_files("VALID_KEY", "", "T99", "all", err, sizeof(err)) == 0);
 
     rd_torrent_t ti;
-    assert(rd_torrent_info("VALID_KEY", "", "T99", &ti, err, sizeof(err)) == 0);
+    rd_torrent_file_t *tfiles = NULL;
+    size_t ntfiles = 0;
+    assert(rd_torrent_info_full("VALID_KEY", "", "T99", &ti, &tfiles, &ntfiles, err, sizeof(err)) == 0);
     assert(strcmp(ti.status, "downloaded") == 0 && ti.num_links == 1);
+    assert(ntfiles == 2);
+    assert(tfiles[0].id == 1 && strcmp(tfiles[0].path, "/Main/game.pkg") == 0 && tfiles[0].bytes == 900 && tfiles[0].selected == 1);
+    assert(tfiles[1].id == 2 && strcmp(tfiles[1].path, "/Extras/readme.txt") == 0 && tfiles[1].bytes == 99 && tfiles[1].selected == 0);
+    free(tfiles);
+    assert(rd_select_files("VALID_KEY", "", "T99", "1,2", err, sizeof(err)) == 0);
 
     const char dummy_tor[] = "d8:announce15:http://test.lan4:infod4:name4:testee";
     assert(rd_add_torrent("VALID_KEY", "", dummy_tor, sizeof(dummy_tor) - 1, tid, sizeof(tid), err, sizeof(err)) == 0);

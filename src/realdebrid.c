@@ -380,10 +380,13 @@ int rd_list_torrents(const char *api_key, const char *doh_url, int limit,
     return 0;
 }
 
-int rd_torrent_info(const char *api_key, const char *doh_url,
-                    const char *id, rd_torrent_t *out,
-                    char *err, size_t err_cap) {
+int rd_torrent_info_full(const char *api_key, const char *doh_url,
+                         const char *id, rd_torrent_t *out,
+                         rd_torrent_file_t **out_files, size_t *out_num_files,
+                         char *err, size_t err_cap) {
     memset(out, 0, sizeof(*out));
+    if (out_files) *out_files = NULL;
+    if (out_num_files) *out_num_files = 0;
     if (check_key(api_key, err, err_cap) != 0) return -1;
 
     char url[512];
@@ -407,8 +410,41 @@ int rd_torrent_info(const char *api_key, const char *doh_url,
         return -1;
     }
     parse_torrent_obj(j, out);
+
+    if (out_files && out_num_files) {
+        const json_val_t *files = json_obj_get(j, "files");
+        if (files && files->type == JSON_ARR) {
+            size_t n = json_arr_len(files);
+            if (n > 2048) n = 2048;
+            if (n > 0) {
+                rd_torrent_file_t *arr = calloc(n, sizeof(*arr));
+                if (arr) {
+                    size_t cnt = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        const json_val_t *fo = json_arr_get(files, i);
+                        if (!fo || fo->type != JSON_OBJ) continue;
+                        rd_torrent_file_t *f = &arr[cnt++];
+                        f->id       = (int)json_as_i64(json_obj_get(fo, "id"), 0);
+                        int64_t fb  = json_as_i64(json_obj_get(fo, "bytes"), 0);
+                        f->bytes    = fb > 0 ? (uint64_t)fb : 0;
+                        f->selected = (int)json_as_i64(json_obj_get(fo, "selected"), 0);
+                        str_copy(f->path, sizeof(f->path), json_as_str(json_obj_get(fo, "path"), ""));
+                    }
+                    *out_files     = arr;
+                    *out_num_files = cnt;
+                }
+            }
+        }
+    }
+
     json_free(j);
     return 0;
+}
+
+int rd_torrent_info(const char *api_key, const char *doh_url,
+                    const char *id, rd_torrent_t *out,
+                    char *err, size_t err_cap) {
+    return rd_torrent_info_full(api_key, doh_url, id, out, NULL, NULL, err, err_cap);
 }
 
 int rd_add_magnet(const char *api_key, const char *doh_url,
@@ -498,11 +534,15 @@ int rd_select_files(const char *api_key, const char *doh_url,
     if (check_key(api_key, err, err_cap) != 0) return -1;
     char url[512];
     snprintf(url, sizeof(url), "%s/torrents/selectFiles/%s", g_rd_base, id);
-    char body[256];
-    snprintf(body, sizeof(body), "files=%s", (files_csv && files_csv[0]) ? files_csv : "all");
+    strbuf_t body;
+    sb_init(&body);
+    sb_append(&body, "files=");
+    sb_append(&body, (files_csv && files_csv[0]) ? files_csv : "all");
     http_resp_t resp;
-    if (http_request("POST", url, api_key, "application/x-www-form-urlencoded",
-                     body, strlen(body), doh_url, 25, &resp) != 0) {
+    int rc = http_request("POST", url, api_key, "application/x-www-form-urlencoded",
+                          body.data, body.len, doh_url, 25, &resp);
+    sb_free(&body);
+    if (rc != 0) {
         str_copy(err, err_cap, resp.error);
         http_resp_free(&resp);
         return -1;

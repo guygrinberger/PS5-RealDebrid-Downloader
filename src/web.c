@@ -911,6 +911,305 @@ static void handle_update_install(int fd) {
     sb_free(&sb);
 }
 
+static void send_torrent_info_json(int fd, const rd_torrent_t *t,
+                                   const rd_torrent_file_t *files, size_t num_files) {
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"kind\":\"torrent\",\"id\":");
+    sb_append_json_str(&sb, t->id);
+    sb_append(&sb, ",\"filename\":");
+    sb_append_json_str(&sb, t->filename);
+    sb_append(&sb, ",\"status\":");
+    sb_append_json_str(&sb, t->status);
+    sb_appendf(&sb, ",\"bytes\":%llu,\"progress\":%.1f,\"files\":[",
+               (unsigned long long)t->bytes, t->progress);
+    for (size_t i = 0; i < num_files; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_appendf(&sb, "{\"id\":%d,\"path\":", files[i].id);
+        sb_append_json_str(&sb, files[i].path);
+        sb_appendf(&sb, ",\"bytes\":%llu,\"selected\":%s}",
+                   (unsigned long long)files[i].bytes, files[i].selected ? "true" : "false");
+    }
+    sb_append(&sb, "],\"links\":[");
+    for (int i = 0; i < t->num_links; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_append_json_str(&sb, t->links[i]);
+    }
+    sb_append(&sb, "]}");
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static int wait_torrent_files(const app_config_t *cfg, const char *tid,
+                              rd_torrent_t *out, rd_torrent_file_t **out_files, size_t *out_nfiles,
+                              char *err, size_t err_cap) {
+    for (int i = 0; i < 16; i++) {
+        if (*out_files) { free(*out_files); *out_files = NULL; *out_nfiles = 0; }
+        if (rd_torrent_info_full(cfg->rd_api_key, cfg->doh_url, tid, out, out_files, out_nfiles, err, err_cap) != 0) {
+            return -1;
+        }
+        if (*out_nfiles > 0 || strcmp(out->status, "magnet_conversion") != 0) {
+            return 0;
+        }
+        usleep(500000);
+    }
+    return 0;
+}
+
+static void handle_rd_torrent_info(int fd, const char *query) {
+    char tid[64] = {0};
+    if (!query_param(query, "id", tid, sizeof(tid)) || !tid[0]) {
+        send_err(fd, "400 Bad Request", "missing torrent id");
+        return;
+    }
+    app_config_t *cfg = config_dup();
+    rd_torrent_t *t   = calloc(1, sizeof(*t));
+    if (!cfg || !t) { free(cfg); free(t); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+
+    rd_torrent_file_t *files = NULL;
+    size_t nfiles = 0;
+    char err[256] = {0};
+    int rc = rd_torrent_info_full(cfg->rd_api_key, cfg->doh_url, tid, t, &files, &nfiles, err, sizeof(err));
+    free(cfg);
+    if (rc != 0) {
+        free(t); free(files);
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    send_torrent_info_json(fd, t, files, nfiles);
+    free(t);
+    free(files);
+}
+
+static void handle_rd_torrent_select(int fd, const char *body) {
+    json_val_t *j = json_parse(body);
+    if (!j || j->type != JSON_OBJ) {
+        json_free(j);
+        send_err(fd, "400 Bad Request", "invalid JSON");
+        return;
+    }
+    const char *tid       = json_as_str(json_obj_get(j, "id"), "");
+    const char *files_csv = json_as_str(json_obj_get(j, "files"), "all");
+    const char *name      = json_as_str(json_obj_get(j, "filename"), "");
+    int queue             = json_as_bool(json_obj_get(j, "queue"), 1);
+    if (!tid[0]) {
+        json_free(j);
+        send_err(fd, "400 Bad Request", "missing torrent id");
+        return;
+    }
+
+    app_config_t *cfg = config_dup();
+    dl_add_opts_t *opts = calloc(1, sizeof(*opts));
+    if (!cfg || !opts) { free(cfg); free(opts); json_free(j); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+    parse_add_opts_json(j, opts);
+
+    char tid_copy[64], name_copy[256];
+    str_copy(tid_copy, sizeof(tid_copy), tid);
+    str_copy(name_copy, sizeof(name_copy), name);
+    char *csv_copy = strdup(files_csv && files_csv[0] ? files_csv : "all");
+    json_free(j);
+    if (!csv_copy) { free(cfg); free(opts); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+
+    char err[256] = {0};
+    int rc = rd_select_files(cfg->rd_api_key, cfg->doh_url, tid_copy, csv_copy, err, sizeof(err));
+    free(csv_copy);
+    free(cfg);
+    if (rc != 0) {
+        free(opts);
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+
+    int dl_id = 0;
+    if (queue) {
+        dl_id = downloader_add_existing_torrent(tid_copy, name_copy, opts, err, sizeof(err));
+        if (dl_id < 0) {
+            free(opts);
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+    }
+    free(opts);
+
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"dl_id\":%d}", dl_id);
+    send_json(fd, "200 OK", resp);
+}
+
+static void handle_rd_torrent_preview_upload(int fd, const http_req_t *req) {
+    if (!req->body || req->body_len == 0) {
+        send_err(fd, "400 Bad Request", "empty .torrent upload");
+        return;
+    }
+    app_config_t *cfg = config_dup();
+    rd_torrent_t *t   = calloc(1, sizeof(*t));
+    if (!cfg || !t) { free(cfg); free(t); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+
+    char tid[64] = {0}, err[256] = {0};
+    if (rd_add_torrent(cfg->rd_api_key, cfg->doh_url, req->body, req->body_len,
+                       tid, sizeof(tid), err, sizeof(err)) != 0) {
+        free(cfg); free(t);
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+
+    rd_torrent_file_t *files = NULL;
+    size_t nfiles = 0;
+    if (wait_torrent_files(cfg, tid, t, &files, &nfiles, err, sizeof(err)) != 0) {
+        free(cfg); free(t); free(files);
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    free(cfg);
+    send_torrent_info_json(fd, t, files, nfiles);
+    free(t);
+    free(files);
+}
+
+static void handle_rd_peek(int fd, const char *body) {
+    json_val_t *j = json_parse(body);
+    const char *link_in = j ? json_as_str(json_obj_get(j, "link"), "") : "";
+    const char *pass_in = j ? json_as_str(json_obj_get(j, "password"), "") : "";
+    int bypass_rd       = j ? json_as_bool(json_obj_get(j, "bypass_rd"), 0) : 0;
+
+    char *link = malloc(2048);
+    char pass[128];
+    if (!link) { json_free(j); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+    str_copy(link, 2048, link_in);
+    str_trim(link);
+    str_copy(pass, sizeof(pass), pass_in);
+    json_free(j);
+
+    rd_link_kind_t kind = rd_classify_url(link);
+    if (kind == RD_LINK_INVALID) {
+        free(link);
+        send_err(fd, "400 Bad Request", "invalid link (expected http://, https://, or magnet:?)");
+        return;
+    }
+
+    app_config_t *cfg = config_dup();
+    if (!cfg) { free(link); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+
+    /* 1. Magnet link: add to Real-Debrid & return full torrent file tree for selective picking! */
+    if (kind == RD_LINK_MAGNET) {
+        rd_torrent_t *t = calloc(1, sizeof(*t));
+        if (!t) { free(cfg); free(link); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+        char tid[64] = {0}, err[256] = {0};
+        if (rd_add_magnet(cfg->rd_api_key, cfg->doh_url, link, tid, sizeof(tid), err, sizeof(err)) != 0) {
+            free(cfg); free(link); free(t);
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+        rd_torrent_file_t *files = NULL;
+        size_t nfiles = 0;
+        if (wait_torrent_files(cfg, tid, t, &files, &nfiles, err, sizeof(err)) != 0) {
+            free(cfg); free(link); free(t); free(files);
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+        free(cfg); free(link);
+        send_torrent_info_json(fd, t, files, nfiles);
+        free(t); free(files);
+        return;
+    }
+
+    /* 2. Direct CDN / RD link / Hoster link: resolve direct URL then peek remote archive via HTTP Range */
+    rd_download_t *rd = calloc(1, sizeof(*rd));
+    if (!rd) { free(cfg); free(link); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+    char err[256] = {0};
+
+    if (kind == RD_LINK_DIRECT_CDN || bypass_rd) {
+        http_probe_t *pr = calloc(1, sizeof(*pr));
+        if (!pr) { free(cfg); free(link); free(rd); send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+        int pok = (http_probe_url(link, cfg->doh_url, pr) == 0);
+        str_copy(rd->download_url, sizeof(rd->download_url), (pok && pr->final_url[0]) ? pr->final_url : link);
+        if (pok && pr->filename[0]) str_copy(rd->filename, sizeof(rd->filename), pr->filename);
+        else url_extract_filename(rd->download_url, rd->filename, sizeof(rd->filename));
+        rd->filesize = (pok && pr->content_length > 0) ? (uint64_t)pr->content_length : 0;
+        str_copy(rd->host, sizeof(rd->host), kind == RD_LINK_DIRECT_CDN ? "real-debrid.com" : "direct");
+        free(pr);
+    } else {
+        if (rd_unrestrict_link(cfg->rd_api_key, cfg->doh_url, link, pass, rd, err, sizeof(err)) != 0) {
+            /* Try hoster folder expansion before failing */
+            if (!strstr(err, "code 8") && !strstr(err, "code 9") && !strstr(err, "not configured")) {
+                char **flinks = NULL;
+                size_t fcnt = 0;
+                char ferr[128] = {0};
+                if (rd_unrestrict_folder(cfg->rd_api_key, cfg->doh_url, link, &flinks, &fcnt, ferr, sizeof(ferr)) == 0 && fcnt > 0) {
+                    strbuf_t sb;
+                    sb_init(&sb);
+                    sb_appendf(&sb, "{\"ok\":true,\"kind\":\"folder\",\"count\":%zu,\"links\":[", fcnt);
+                    for (size_t i = 0; i < fcnt; i++) {
+                        if (i) sb_append_char(&sb, ',');
+                        sb_append_json_str(&sb, flinks[i]);
+                        free(flinks[i]);
+                    }
+                    free(flinks);
+                    sb_append(&sb, "]}");
+                    free(cfg); free(link); free(rd);
+                    send_json(fd, "200 OK", sb.data);
+                    sb_free(&sb);
+                    return;
+                }
+                for (size_t i = 0; i < fcnt; i++) free(flinks[i]);
+                free(flinks);
+            }
+            free(cfg); free(link); free(rd);
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+    }
+    free(link);
+
+    int is_arc = is_archive_filename(rd->filename);
+    archive_entry_info_t *entries = NULL;
+    size_t ecount = 0;
+    uint64_t etotal = 0;
+    int partial = 0;
+    char fmt[64] = {0};
+    char peek_err[256] = {0};
+    int peek_ok = 0;
+
+    if (is_arc && rd->download_url[0]) {
+        if (extractor_list_remote_url(rd->download_url, cfg->doh_url, pass,
+                                      &entries, &ecount, &etotal, &partial,
+                                      fmt, sizeof(fmt), peek_err, sizeof(peek_err)) == 0) {
+            peek_ok = 1;
+        }
+    }
+    free(cfg);
+
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"kind\":\"file\",\"filename\":");
+    sb_append_json_str(&sb, rd->filename);
+    sb_appendf(&sb, ",\"filesize\":%llu,\"host\":", (unsigned long long)rd->filesize);
+    sb_append_json_str(&sb, rd->host);
+    sb_append(&sb, ",\"download\":");
+    sb_append_json_str(&sb, rd->download_url);
+    sb_appendf(&sb, ",\"is_archive\":%s,\"peek_ok\":%s,\"partial\":%s,\"format\":",
+               is_arc ? "true" : "false", peek_ok ? "true" : "false", partial ? "true" : "false");
+    sb_append_json_str(&sb, fmt);
+    sb_append(&sb, ",\"peek_error\":");
+    sb_append_json_str(&sb, peek_err);
+    sb_appendf(&sb, ",\"count\":%zu,\"total_bytes\":%llu,\"entries\":[",
+               ecount, (unsigned long long)etotal);
+    for (size_t i = 0; i < ecount && i < 500; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"pathname\":");
+        sb_append_json_str(&sb, entries[i].pathname);
+        sb_appendf(&sb, ",\"size\":%llu,\"is_dir\":%s,\"encrypted\":%s}",
+                   (unsigned long long)entries[i].size,
+                   entries[i].is_dir ? "true" : "false",
+                   entries[i].encrypted ? "true" : "false");
+    }
+    sb_append(&sb, "]}");
+    free(entries);
+    free(rd);
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
 static void handle_rd_unrestrict(int fd, const char *body) {
     json_val_t *j = json_parse(body);
     const char *link = j ? json_as_str(json_obj_get(j, "link"), "") : "";
@@ -1002,6 +1301,18 @@ static void dispatch_request(int fd, const http_req_t *req) {
         handle_rd_torrents(fd);
         return;
     }
+    if (is_get && strcmp(req->path, "/api/rd/torrents/info") == 0) {
+        handle_rd_torrent_info(fd, req->query);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/torrents/select") == 0) {
+        handle_rd_torrent_select(fd, req->body);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/torrents/preview_upload") == 0) {
+        handle_rd_torrent_preview_upload(fd, req);
+        return;
+    }
     if (is_post && strcmp(req->path, "/api/rd/torrents/delete") == 0) {
         json_val_t *j = json_parse(req->body);
         const char *id = j ? json_as_str(json_obj_get(j, "id"), "") : "";
@@ -1012,6 +1323,10 @@ static void dispatch_request(int fd, const http_req_t *req) {
         json_free(j);
         if (rc != 0) send_err(fd, "400 Bad Request", err[0] ? err : "missing id");
         else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/peek") == 0) {
+        handle_rd_peek(fd, req->body);
         return;
     }
     if (is_post && strcmp(req->path, "/api/rd/unrestrict") == 0) {
