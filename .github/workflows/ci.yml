@@ -1,0 +1,61 @@
+name: CI — Tests & PS5 ELF Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host Tests (ASan/UBSan + UI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang make pkg-config python3 nodejs libcurl4-openssl-dev libarchive-dev
+
+      - name: Run full host test suite
+        run: make test
+
+  ps5-build:
+    name: PS5 14.42+ ELF Cross-Compile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PS5 toolchain prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git clang-18 lld-18 llvm-18 make wget tar xz-utils python3 python3-pyelftools
+
+      - name: Restore cached PS5 Payload SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ps5-payload-sdk
+          key: ps5-sdk-1442-${{ hashFiles('.github/scripts/setup-sdk.sh') }}
+
+      - name: Build PS5 Payload SDK (14.42+) + static libs
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk bash .github/scripts/setup-sdk.sh
+
+      - name: Compile ps5-realdebrid-downloader.elf
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk make ps5
+          file ps5-realdebrid-downloader.elf
+          sha256sum ps5-realdebrid-downloader.elf
+
+      - name: Upload PS5 ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5-realdebrid-downloader-elf
+          path: ps5-realdebrid-downloader.elf
+          if-no-files-found: error

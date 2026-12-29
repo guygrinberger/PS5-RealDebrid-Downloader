@@ -1,0 +1,1035 @@
+#ifndef __PROSPERO__
+#define _DEFAULT_SOURCE
+#endif
+#include "web.h"
+#include "config.h"
+#include "downloader.h"
+#include "extractor.h"
+#include "http_client.h"
+#include "log.h"
+#include "platform.h"
+#include "realdebrid.h"
+#include "storage.h"
+#include "util.h"
+#include "version.h"
+#include "web_index.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#define WEB_HDR_MAX   8192
+#define WEB_BODY_MAX  (4 * 1024 * 1024) /* allows .torrent uploads up to 4 MiB */
+
+static volatile int g_web_running = 0;
+static int          g_web_port    = APP_DEFAULT_PORT;
+static int          g_listen_fd   = -1;
+static char         g_data_dir[512];
+static pthread_t    g_web_thr;
+
+typedef struct {
+    char   method[16];
+    char   path[512];
+    char   query[1024];
+    int    has_csrf_hdr;
+    size_t content_length;
+    char  *body;
+    size_t body_len;
+} http_req_t;
+
+static int send_all(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, p + off, len - off, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void send_resp(int fd, const char *status, const char *ctype, const void *body, size_t len) {
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
+                     "Connection: close\r\n\r\n",
+                     status, ctype, len);
+    if (n > 0) send_all(fd, hdr, (size_t)n);
+    if (body && len > 0) send_all(fd, body, len);
+}
+
+static void send_json(int fd, const char *status, const char *json) {
+    if (!json) json = "{}";
+    send_resp(fd, status, "application/json; charset=utf-8", json, strlen(json));
+}
+
+static void send_err(int fd, const char *status, const char *msg) {
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":false,\"error\":");
+    sb_append_json_str(&sb, msg ? msg : "unknown error");
+    sb_append_char(&sb, '}');
+    send_json(fd, status, sb.data ? sb.data : "{\"ok\":false}");
+    sb_free(&sb);
+}
+
+static int query_param(const char *query, const char *key, char *out, size_t cap) {
+    if (!query || !key || !out || cap == 0) return 0;
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        if (len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            char raw[1024];
+            size_t vlen = len - klen - 1;
+            if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
+            memcpy(raw, p + klen + 1, vlen);
+            raw[vlen] = '\0';
+            url_decode(raw, out, cap);
+            return 1;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
+static int read_request(int fd, http_req_t *req) {
+    memset(req, 0, sizeof(*req));
+    char *buf = malloc(WEB_HDR_MAX + 1);
+    if (!buf) return -1;
+    size_t got = 0;
+    char *hdr_end = NULL;
+
+    while (got < WEB_HDR_MAX) {
+        ssize_t n = recv(fd, buf + got, WEB_HDR_MAX - got, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            free(buf);
+            return -1;
+        }
+        got += (size_t)n;
+        buf[got] = '\0';
+        hdr_end = strstr(buf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end) { free(buf); return -1; }
+
+    size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+    *hdr_end = '\0';
+
+    /* Parse request line */
+    char *line_end = strstr(buf, "\r\n");
+    if (line_end) *line_end = '\0';
+    char target[1536] = {0};
+    if (sscanf(buf, "%15s %1535s", req->method, target) != 2) {
+        free(buf);
+        return -1;
+    }
+    char *q = strchr(target, '?');
+    if (q) {
+        *q = '\0';
+        str_copy(req->query, sizeof(req->query), q + 1);
+    }
+    str_copy(req->path, sizeof(req->path), target);
+
+    /* Parse headers */
+    if (line_end) {
+        char *h = line_end + 2;
+        while (*h) {
+            char *next = strstr(h, "\r\n");
+            if (next) *next = '\0';
+            if (strncasecmp(h, "Content-Length:", 15) == 0) {
+                long long cl = strtoll(h + 15, NULL, 10);
+                if (cl > 0) req->content_length = (size_t)cl;
+            } else if (strncasecmp(h, APP_WEB_HEADER_MARK ":", strlen(APP_WEB_HEADER_MARK) + 1) == 0) {
+                req->has_csrf_hdr = 1;
+            }
+            if (!next) break;
+            h = next + 2;
+        }
+    }
+
+    if (req->content_length > WEB_BODY_MAX) {
+        free(buf);
+        return -2;
+    }
+
+    if (req->content_length > 0) {
+        req->body = malloc(req->content_length + 1);
+        if (!req->body) { free(buf); return -1; }
+        size_t already = got > hdr_len ? (got - hdr_len) : 0;
+        if (already > req->content_length) already = req->content_length;
+        if (already > 0) memcpy(req->body, buf + hdr_len, already);
+        size_t have = already;
+        while (have < req->content_length) {
+            ssize_t n = recv(fd, req->body + have, req->content_length - have, 0);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                free(req->body);
+                req->body = NULL;
+                free(buf);
+                return -1;
+            }
+            have += (size_t)n;
+        }
+        req->body[have] = '\0';
+        req->body_len   = have;
+    } else {
+        req->body = strdup("");
+        req->body_len = 0;
+    }
+
+    free(buf);
+    return 0;
+}
+
+/* ---- Route handlers ---- */
+
+static void append_drives_json(strbuf_t *sb) {
+    storage_drive_t drives[STORAGE_MAX_DRIVES];
+    int n = storage_list_drives(drives, STORAGE_MAX_DRIVES);
+    sb_append_char(sb, '[');
+    for (int i = 0; i < n; i++) {
+        if (i) sb_append_char(sb, ',');
+        sb_append(sb, "{\"path\":");
+        sb_append_json_str(sb, drives[i].path);
+        sb_append(sb, ",\"label\":");
+        sb_append_json_str(sb, drives[i].label);
+        sb_append(sb, ",\"kind\":");
+        sb_append_json_str(sb, drives[i].kind);
+        sb_appendf(sb, ",\"free_bytes\":%llu,\"total_bytes\":%llu,\"writable\":%s}",
+                   (unsigned long long)drives[i].free_bytes,
+                   (unsigned long long)drives[i].total_bytes,
+                   drives[i].writable ? "true" : "false");
+    }
+    sb_append_char(sb, ']');
+}
+
+static void handle_status(int fd) {
+    platform_info_t pi;
+    platform_get_info(&pi);
+    app_config_t cfg;
+    config_get(&cfg);
+
+    char *cfg_json = NULL, *q_json = NULL, *e_json = NULL;
+    config_to_json(&cfg, 1, &cfg_json);
+    downloader_queue_json(&q_json);
+    extractor_jobs_json(&e_json);
+
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"app\":{\"name\":");
+    sb_append_json_str(&sb, APP_NAME);
+    sb_append(&sb, ",\"version\":");
+    sb_append_json_str(&sb, APP_VERSION);
+    sb_append(&sb, ",\"min_fw\":");
+    sb_append_json_str(&sb, APP_MIN_FW_STR);
+    sb_append(&sb, ",\"repo\":");
+    sb_append_json_str(&sb, APP_GITHUB_REPO);
+    sb_appendf(&sb, ",\"port\":%d},\"system\":{\"platform\":", g_web_port);
+    sb_append_json_str(&sb, pi.platform);
+    sb_append(&sb, ",\"model\":");
+    sb_append_json_str(&sb, pi.model);
+    sb_append(&sb, ",\"firmware\":");
+    sb_append_json_str(&sb, pi.firmware);
+    sb_appendf(&sb, ",\"fw_supported\":%s,\"lan_ip\":", pi.fw_supported ? "true" : "false");
+    sb_append_json_str(&sb, pi.lan_ip);
+    sb_appendf(&sb, ",\"uptime_sec\":%lld},\"config\":%s,\"drives\":",
+               (long long)pi.uptime_sec, cfg_json ? cfg_json : "{}");
+    append_drives_json(&sb);
+    sb_appendf(&sb, ",\"downloads\":%s,\"extractions\":%s}",
+               q_json ? q_json : "[]", e_json ? e_json : "[]");
+
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+    free(cfg_json);
+    free(q_json);
+    free(e_json);
+}
+
+static void handle_rd_verify(int fd, const char *body) {
+    app_config_t cfg;
+    config_get(&cfg);
+    char key[256];
+    str_copy(key, sizeof(key), cfg.rd_api_key);
+
+    json_val_t *j = json_parse(body);
+    if (j && j->type == JSON_OBJ) {
+        const char *supplied = json_as_str(json_obj_get(j, "api_key"), NULL);
+        if (supplied && supplied[0] && strcmp(supplied, "__KEEP__") != 0) {
+            str_copy(key, sizeof(key), supplied);
+            str_trim(key);
+        }
+        int save = json_as_bool(json_obj_get(j, "save"), 0);
+        if (save && key[0]) {
+            str_copy(cfg.rd_api_key, sizeof(cfg.rd_api_key), key);
+        }
+        json_free(j);
+        rd_user_t u;
+        char err[256] = {0};
+        if (rd_get_user(key, cfg.doh_url, &u, err, sizeof(err)) != 0) {
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+        if (save && key[0]) {
+            config_set(&cfg);
+            log_info("rd: verified and saved API key for user '%s' (%s)", u.username, u.type);
+        }
+        strbuf_t sb;
+        sb_init(&sb);
+        sb_appendf(&sb, "{\"ok\":true,\"user\":{\"id\":%lld,\"username\":", (long long)u.id);
+        sb_append_json_str(&sb, u.username);
+        sb_append(&sb, ",\"email\":");
+        sb_append_json_str(&sb, u.email);
+        sb_append(&sb, ",\"type\":");
+        sb_append_json_str(&sb, u.type);
+        sb_appendf(&sb, ",\"premium_sec\":%lld,\"points\":%lld,\"expiration\":",
+                   (long long)u.premium_sec, (long long)u.points);
+        sb_append_json_str(&sb, u.expiration);
+        sb_append(&sb, "}}");
+        send_json(fd, "200 OK", sb.data);
+        sb_free(&sb);
+        return;
+    }
+    json_free(j);
+
+    rd_user_t u;
+    char err[256] = {0};
+    if (rd_get_user(key, cfg.doh_url, &u, err, sizeof(err)) != 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_appendf(&sb, "{\"ok\":true,\"user\":{\"id\":%lld,\"username\":", (long long)u.id);
+    sb_append_json_str(&sb, u.username);
+    sb_append(&sb, ",\"email\":");
+    sb_append_json_str(&sb, u.email);
+    sb_append(&sb, ",\"type\":");
+    sb_append_json_str(&sb, u.type);
+    sb_appendf(&sb, ",\"premium_sec\":%lld,\"points\":%lld,\"expiration\":",
+               (long long)u.premium_sec, (long long)u.points);
+    sb_append_json_str(&sb, u.expiration);
+    sb_append(&sb, "}}");
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void handle_rd_downloads(int fd) {
+    app_config_t cfg;
+    config_get(&cfg);
+    rd_download_t *items = NULL;
+    size_t count = 0;
+    char err[256] = {0};
+    if (rd_list_downloads(cfg.rd_api_key, cfg.doh_url, 50, &items, &count, err, sizeof(err)) != 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"items\":[");
+    for (size_t i = 0; i < count; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"id\":");
+        sb_append_json_str(&sb, items[i].id);
+        sb_append(&sb, ",\"filename\":");
+        sb_append_json_str(&sb, items[i].filename);
+        sb_appendf(&sb, ",\"filesize\":%llu,\"host\":", (unsigned long long)items[i].filesize);
+        sb_append_json_str(&sb, items[i].host);
+        sb_append(&sb, ",\"download\":");
+        sb_append_json_str(&sb, items[i].download_url);
+        sb_append(&sb, ",\"link\":");
+        sb_append_json_str(&sb, items[i].original_link);
+        sb_append(&sb, ",\"generated\":");
+        sb_append_json_str(&sb, items[i].generated);
+        sb_appendf(&sb, ",\"is_archive\":%s}", is_archive_filename(items[i].filename) ? "true" : "false");
+    }
+    sb_append(&sb, "]}");
+    free(items);
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void handle_rd_torrents(int fd) {
+    app_config_t cfg;
+    config_get(&cfg);
+    rd_torrent_t *items = NULL;
+    size_t count = 0;
+    char err[256] = {0};
+    if (rd_list_torrents(cfg.rd_api_key, cfg.doh_url, 50, &items, &count, err, sizeof(err)) != 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"items\":[");
+    for (size_t i = 0; i < count; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"id\":");
+        sb_append_json_str(&sb, items[i].id);
+        sb_append(&sb, ",\"filename\":");
+        sb_append_json_str(&sb, items[i].filename);
+        sb_append(&sb, ",\"status\":");
+        sb_append_json_str(&sb, items[i].status);
+        sb_appendf(&sb, ",\"bytes\":%llu,\"progress\":%.1f,\"added\":",
+                   (unsigned long long)items[i].bytes, items[i].progress);
+        sb_append_json_str(&sb, items[i].added);
+        sb_append(&sb, ",\"links\":[");
+        for (int k = 0; k < items[i].num_links; k++) {
+            if (k) sb_append_char(&sb, ',');
+            sb_append_json_str(&sb, items[i].links[k]);
+        }
+        sb_append(&sb, "]}");
+    }
+    sb_append(&sb, "]}");
+    free(items);
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void parse_add_opts_json(const json_val_t *j, dl_add_opts_t *opts) {
+    memset(opts, 0, sizeof(*opts));
+    opts->auto_extract         = -1;
+    opts->delete_after_extract = -1;
+    opts->extract_subfolder    = -1;
+    if (!j || j->type != JSON_OBJ) return;
+
+    const json_val_t *v;
+    if ((v = json_obj_get(j, "dest_dir")))             str_copy(opts->dest_dir, sizeof(opts->dest_dir), json_as_str(v, ""));
+    if ((v = json_obj_get(j, "filename")))             str_copy(opts->filename, sizeof(opts->filename), json_as_str(v, ""));
+    if ((v = json_obj_get(j, "password")))             str_copy(opts->password, sizeof(opts->password), json_as_str(v, ""));
+    if ((v = json_obj_get(j, "auto_extract")))         opts->auto_extract = json_as_bool(v, 1);
+    if ((v = json_obj_get(j, "delete_after_extract"))) opts->delete_after_extract = json_as_bool(v, 0);
+    if ((v = json_obj_get(j, "extract_subfolder")))    opts->extract_subfolder = json_as_bool(v, 1);
+    if ((v = json_obj_get(j, "bypass_rd")))            opts->bypass_rd = json_as_bool(v, 0);
+    if ((v = json_obj_get(j, "connections")))          opts->connections = (int)json_as_i64(v, 0);
+}
+
+static void handle_downloads_add(int fd, const char *body) {
+    json_val_t *j = json_parse(body);
+    if (!j || j->type != JSON_OBJ) {
+        json_free(j);
+        send_err(fd, "400 Bad Request", "invalid JSON payload");
+        return;
+    }
+    const char *links = json_as_str(json_obj_get(j, "links"), NULL);
+    if (!links) links = json_as_str(json_obj_get(j, "url"), NULL);
+    if (!links || !links[0]) {
+        json_free(j);
+        send_err(fd, "400 Bad Request", "missing 'links' field");
+        return;
+    }
+    dl_add_opts_t opts;
+    parse_add_opts_json(j, &opts);
+    json_free(j);
+
+    int ids[64];
+    char err[256] = {0};
+    int count = downloader_add_batch(links, &opts, ids, 64, err, sizeof(err));
+    if (count <= 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_appendf(&sb, "{\"ok\":true,\"added\":%d,\"ids\":[", count);
+    for (int i = 0; i < count && i < 64; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_appendf(&sb, "%d", ids[i]);
+    }
+    sb_append(&sb, "]}");
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void handle_downloads_torrent(int fd, const http_req_t *req) {
+    if (!req->body || req->body_len == 0) {
+        send_err(fd, "400 Bad Request", "empty .torrent upload");
+        return;
+    }
+    dl_add_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.auto_extract         = -1;
+    opts.delete_after_extract = -1;
+    opts.extract_subfolder    = -1;
+    char val[512];
+    if (query_param(req->query, "dest_dir", val, sizeof(val))) str_copy(opts.dest_dir, sizeof(opts.dest_dir), val);
+    if (query_param(req->query, "auto_extract", val, sizeof(val))) opts.auto_extract = atoi(val) ? 1 : 0;
+    if (query_param(req->query, "delete_after_extract", val, sizeof(val))) opts.delete_after_extract = atoi(val) ? 1 : 0;
+    if (query_param(req->query, "extract_subfolder", val, sizeof(val))) opts.extract_subfolder = atoi(val) ? 1 : 0;
+    char name[256] = "upload.torrent";
+    if (query_param(req->query, "name", val, sizeof(val)) && val[0]) str_copy(name, sizeof(name), val);
+
+    char err[256] = {0};
+    int id = downloader_add_torrent_file(req->body, req->body_len, name, &opts, err, sizeof(err));
+    if (id < 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"id\":%d}", id);
+    send_json(fd, "200 OK", resp);
+}
+
+static void handle_downloads_action(int fd, const char *body) {
+    json_val_t *j = json_parse(body);
+    if (!j || j->type != JSON_OBJ) {
+        json_free(j);
+        send_err(fd, "400 Bad Request", "invalid JSON");
+        return;
+    }
+    const char *act = json_as_str(json_obj_get(j, "action"), "");
+    int id = (int)json_as_i64(json_obj_get(j, "id"), 0);
+    int del_part = json_as_bool(json_obj_get(j, "delete_partial"), 1);
+
+    int rc = -1;
+    if (strcmp(act, "pause") == 0)               rc = downloader_pause(id);
+    else if (strcmp(act, "resume") == 0)         rc = downloader_resume(id);
+    else if (strcmp(act, "cancel") == 0)         rc = downloader_cancel(id, del_part);
+    else if (strcmp(act, "retry") == 0)          rc = downloader_retry(id);
+    else if (strcmp(act, "remove") == 0)         rc = downloader_remove(id);
+    else if (strcmp(act, "pause_all") == 0)      rc = downloader_pause_all();
+    else if (strcmp(act, "resume_all") == 0)     rc = downloader_resume_all();
+    else if (strcmp(act, "clear_finished") == 0) rc = downloader_clear_finished();
+    json_free(j);
+
+    if (rc != 0) send_err(fd, "400 Bad Request", "action failed or job not found");
+    else send_json(fd, "200 OK", "{\"ok\":true}");
+}
+
+static void handle_storage_list(int fd, const char *query) {
+    char path[STORAGE_PATH_MAX];
+    if (!query_param(query, "path", path, sizeof(path)) || !path[0]) {
+        app_config_t cfg;
+        config_get(&cfg);
+        str_copy(path, sizeof(path), storage_default_root());
+        (void)cfg;
+    }
+    char resolved[STORAGE_PATH_MAX];
+    if (storage_resolve_existing(path, resolved, sizeof(resolved)) != 0) {
+        send_err(fd, "404 Not Found", "directory does not exist or is outside Sony storage");
+        return;
+    }
+    storage_entry_t *entries = NULL;
+    size_t count = 0;
+    if (storage_list_dir(resolved, &entries, &count) != 0) {
+        send_err(fd, "500 Internal Server Error", "failed to read directory");
+        return;
+    }
+    uint64_t free_b = 0, total_b = 0;
+    storage_free_space(resolved, &free_b, &total_b);
+
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"path\":");
+    sb_append_json_str(&sb, resolved);
+    sb_appendf(&sb, ",\"free_bytes\":%llu,\"total_bytes\":%llu,\"entries\":[",
+               (unsigned long long)free_b, (unsigned long long)total_b);
+    for (size_t i = 0; i < count; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"name\":");
+        sb_append_json_str(&sb, entries[i].name);
+        sb_append(&sb, ",\"path\":");
+        sb_append_json_str(&sb, entries[i].path);
+        sb_appendf(&sb, ",\"is_dir\":%s,\"is_archive\":%s,\"is_pkg\":%s,\"size\":%llu,\"mtime\":%lld}",
+                   entries[i].is_dir ? "true" : "false",
+                   entries[i].is_archive ? "true" : "false",
+                   entries[i].is_pkg ? "true" : "false",
+                   (unsigned long long)entries[i].size,
+                   (long long)entries[i].mtime);
+    }
+    sb_append(&sb, "]}");
+    free(entries);
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void handle_extract_preview(int fd, const char *body) {
+    json_val_t *j = json_parse(body);
+    if (!j || j->type != JSON_OBJ) { json_free(j); send_err(fd, "400 Bad Request", "invalid JSON"); return; }
+    const char *path = json_as_str(json_obj_get(j, "path"), "");
+    const char *pass = json_as_str(json_obj_get(j, "password"), "");
+
+    archive_entry_info_t *entries = NULL;
+    size_t count = 0;
+    uint64_t total = 0;
+    char err[256] = {0};
+    int rc = extractor_list_entries(path, pass, &entries, &count, &total, err, sizeof(err));
+    json_free(j);
+    if (rc != 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_appendf(&sb, "{\"ok\":true,\"count\":%zu,\"total_bytes\":%llu,\"entries\":[",
+               count, (unsigned long long)total);
+    for (size_t i = 0; i < count && i < 500; i++) {
+        if (i) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"pathname\":");
+        sb_append_json_str(&sb, entries[i].pathname);
+        sb_appendf(&sb, ",\"size\":%llu,\"is_dir\":%s,\"encrypted\":%s}",
+                   (unsigned long long)entries[i].size,
+                   entries[i].is_dir ? "true" : "false",
+                   entries[i].encrypted ? "true" : "false");
+    }
+    sb_append(&sb, "]}");
+    free(entries);
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void handle_extract_start(int fd, const char *body) {
+    json_val_t *j = json_parse(body);
+    if (!j || j->type != JSON_OBJ) { json_free(j); send_err(fd, "400 Bad Request", "invalid JSON"); return; }
+    const char *src  = json_as_str(json_obj_get(j, "archive_path"), "");
+    const char *dst  = json_as_str(json_obj_get(j, "dest_dir"), "");
+    const char *pass = json_as_str(json_obj_get(j, "password"), "");
+    app_config_t cfg;
+    config_get(&cfg);
+    int sub = json_as_bool(json_obj_get(j, "create_subfolder"), cfg.extract_subfolder);
+    int del = json_as_bool(json_obj_get(j, "delete_source"), cfg.delete_after_extract);
+
+    char err[256] = {0};
+    int id = extractor_enqueue(src, dst, pass, sub, del, err, sizeof(err));
+    json_free(j);
+    if (id < 0) {
+        send_err(fd, "400 Bad Request", err);
+        return;
+    }
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"id\":%d}", id);
+    send_json(fd, "200 OK", resp);
+}
+
+static void handle_update_check(int fd) {
+    app_config_t cfg;
+    config_get(&cfg);
+    char url[256];
+    snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases/latest", APP_GITHUB_REPO);
+    http_resp_t resp;
+    if (http_request("GET", url, NULL, NULL, NULL, 0, cfg.doh_url, 15, &resp) != 0) {
+        send_err(fd, "502 Bad Gateway", resp.error);
+        http_resp_free(&resp);
+        return;
+    }
+    if (resp.status != 200) {
+        http_resp_free(&resp);
+        send_err(fd, "502 Bad Gateway", "no published GitHub release found yet");
+        return;
+    }
+    json_val_t *j = json_parse(resp.body);
+    http_resp_free(&resp);
+    if (!j || j->type != JSON_OBJ) {
+        json_free(j);
+        send_err(fd, "502 Bad Gateway", "invalid GitHub API response");
+        return;
+    }
+    const char *tag  = json_as_str(json_obj_get(j, "tag_name"), "");
+    const char *html = json_as_str(json_obj_get(j, "html_url"), "");
+    const char *ver  = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
+    int newer = (ver[0] && strcmp(ver, APP_VERSION) != 0);
+
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append(&sb, "{\"ok\":true,\"current\":");
+    sb_append_json_str(&sb, APP_VERSION);
+    sb_append(&sb, ",\"latest\":");
+    sb_append_json_str(&sb, ver);
+    sb_appendf(&sb, ",\"update_available\":%s,\"url\":", newer ? "true" : "false");
+    sb_append_json_str(&sb, html);
+    sb_append_char(&sb, '}');
+    json_free(j);
+    send_json(fd, "200 OK", sb.data);
+    sb_free(&sb);
+}
+
+static void dispatch_request(int fd, const http_req_t *req) {
+    int is_get  = (strcmp(req->method, "GET") == 0);
+    int is_post = (strcmp(req->method, "POST") == 0);
+
+    if (is_post && !req->has_csrf_hdr) {
+        send_err(fd, "403 Forbidden", "missing X-RD-PS5 header");
+        return;
+    }
+
+    if (is_get && (strcmp(req->path, "/") == 0 || strcmp(req->path, "/index.html") == 0)) {
+        send_resp(fd, "200 OK", "text/html; charset=utf-8", g_web_index, g_web_index_len);
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/status") == 0) {
+        handle_status(fd);
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/config") == 0) {
+        app_config_t cfg;
+        config_get(&cfg);
+        char *j = NULL;
+        config_to_json(&cfg, 1, &j);
+        send_json(fd, "200 OK", j ? j : "{}");
+        free(j);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/config") == 0) {
+        char err[256] = {0};
+        if (config_update_from_json(req->body, err, sizeof(err)) != 0) {
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+        send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/verify") == 0) {
+        handle_rd_verify(fd, req->body);
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/rd/downloads") == 0) {
+        handle_rd_downloads(fd);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/downloads/delete") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *id = j ? json_as_str(json_obj_get(j, "id"), "") : "";
+        app_config_t cfg;
+        config_get(&cfg);
+        char err[256] = {0};
+        int rc = (id[0]) ? rd_delete_download(cfg.rd_api_key, cfg.doh_url, id, err, sizeof(err)) : -1;
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", err[0] ? err : "missing id");
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/rd/torrents") == 0) {
+        handle_rd_torrents(fd);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/torrents/delete") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *id = j ? json_as_str(json_obj_get(j, "id"), "") : "";
+        app_config_t cfg;
+        config_get(&cfg);
+        char err[256] = {0};
+        int rc = (id[0]) ? rd_delete_torrent(cfg.rd_api_key, cfg.doh_url, id, err, sizeof(err)) : -1;
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", err[0] ? err : "missing id");
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/rd/unrestrict") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *link = j ? json_as_str(json_obj_get(j, "link"), "") : "";
+        const char *pass = j ? json_as_str(json_obj_get(j, "password"), "") : "";
+        app_config_t cfg;
+        config_get(&cfg);
+        rd_download_t rd;
+        char err[256] = {0};
+        int rc = rd_unrestrict_link(cfg.rd_api_key, cfg.doh_url, link, pass, &rd, err, sizeof(err));
+        json_free(j);
+        if (rc != 0) {
+            send_err(fd, "400 Bad Request", err);
+            return;
+        }
+        strbuf_t sb;
+        sb_init(&sb);
+        sb_append(&sb, "{\"ok\":true,\"filename\":");
+        sb_append_json_str(&sb, rd.filename);
+        sb_appendf(&sb, ",\"filesize\":%llu,\"host\":", (unsigned long long)rd.filesize);
+        sb_append_json_str(&sb, rd.host);
+        sb_append(&sb, ",\"download\":");
+        sb_append_json_str(&sb, rd.download_url);
+        sb_appendf(&sb, ",\"is_archive\":%s}", is_archive_filename(rd.filename) ? "true" : "false");
+        send_json(fd, "200 OK", sb.data);
+        sb_free(&sb);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/downloads/add") == 0) {
+        handle_downloads_add(fd, req->body);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/downloads/torrent") == 0) {
+        handle_downloads_torrent(fd, req);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/downloads/action") == 0) {
+        handle_downloads_action(fd, req->body);
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/history") == 0) {
+        char *h = NULL;
+        downloader_history_json(&h);
+        strbuf_t sb;
+        sb_init(&sb);
+        sb_appendf(&sb, "{\"ok\":true,\"items\":%s}", h ? h : "[]");
+        send_json(fd, "200 OK", sb.data);
+        sb_free(&sb);
+        free(h);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/history/clear") == 0) {
+        downloader_clear_history();
+        send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/storage/drives") == 0) {
+        strbuf_t sb;
+        sb_init(&sb);
+        sb_append(&sb, "{\"ok\":true,\"drives\":");
+        append_drives_json(&sb);
+        sb_append_char(&sb, '}');
+        send_json(fd, "200 OK", sb.data);
+        sb_free(&sb);
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/storage/list") == 0) {
+        handle_storage_list(fd, req->query);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/storage/mkdir") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *p = j ? json_as_str(json_obj_get(j, "path"), "") : "";
+        char err[256] = {0};
+        int rc = storage_mkdir(p, err, sizeof(err));
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", err);
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/storage/rename") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *from = j ? json_as_str(json_obj_get(j, "from"), "") : "";
+        const char *to   = j ? json_as_str(json_obj_get(j, "to"), "") : "";
+        char err[256] = {0};
+        int rc = storage_rename(from, to, err, sizeof(err));
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", err);
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/storage/delete") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *p = j ? json_as_str(json_obj_get(j, "path"), "") : "";
+        char err[256] = {0};
+        int rc = storage_delete(p, err, sizeof(err));
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", err);
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/storage/sha256") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *p = j ? json_as_str(json_obj_get(j, "path"), "") : "";
+        char resolved[STORAGE_PATH_MAX];
+        char hex[65];
+        if (!p[0] || storage_resolve_existing(p, resolved, sizeof(resolved)) != 0 ||
+            sha256_file(resolved, hex, NULL) != 0) {
+            json_free(j);
+            send_err(fd, "400 Bad Request", "could not hash file");
+            return;
+        }
+        json_free(j);
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"sha256\":\"%s\"}", hex);
+        send_json(fd, "200 OK", resp);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/storage/pkg_inspect") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *p = j ? json_as_str(json_obj_get(j, "path"), "") : "";
+        pkg_header_info_t info;
+        int rc = storage_inspect_pkg(p, &info);
+        json_free(j);
+        if (rc != 0) {
+            send_err(fd, "400 Bad Request", "not a valid PS4/PS5 PKG header");
+            return;
+        }
+        strbuf_t sb;
+        sb_init(&sb);
+        sb_append(&sb, "{\"ok\":true,\"format\":");
+        sb_append_json_str(&sb, info.format);
+        sb_append(&sb, ",\"content_id\":");
+        sb_append_json_str(&sb, info.content_id);
+        sb_append(&sb, ",\"title_id\":");
+        sb_append_json_str(&sb, info.title_id);
+        sb_appendf(&sb, ",\"file_size\":%llu}", (unsigned long long)info.file_size);
+        send_json(fd, "200 OK", sb.data);
+        sb_free(&sb);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/storage/pkg_install") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *p = j ? json_as_str(json_obj_get(j, "path"), "") : "";
+        char resolved[STORAGE_PATH_MAX], err[256] = {0};
+        if (!p[0] || storage_resolve_existing(p, resolved, sizeof(resolved)) != 0) {
+            json_free(j);
+            send_err(fd, "400 Bad Request", "invalid package path");
+            return;
+        }
+        int rc = platform_install_pkg(resolved, err, sizeof(err));
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", err);
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/extract/preview") == 0) {
+        handle_extract_preview(fd, req->body);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/extract/start") == 0) {
+        handle_extract_start(fd, req->body);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/extract/action") == 0) {
+        json_val_t *j = json_parse(req->body);
+        const char *act = j ? json_as_str(json_obj_get(j, "action"), "") : "";
+        int id = j ? (int)json_as_i64(json_obj_get(j, "id"), 0) : 0;
+        int rc = -1;
+        if (strcmp(act, "cancel") == 0)               rc = extractor_cancel(id);
+        else if (strcmp(act, "clear_finished") == 0) rc = extractor_clear_finished();
+        json_free(j);
+        if (rc != 0) send_err(fd, "400 Bad Request", "extraction action failed");
+        else send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/logs") == 0) {
+        char *buf = malloc(196 * 1024);
+        if (!buf) { send_err(fd, "500 Internal Server Error", "out of memory"); return; }
+        size_t len = log_snapshot(buf, 196 * 1024);
+        send_resp(fd, "200 OK", "text/plain; charset=utf-8", buf, len);
+        free(buf);
+        return;
+    }
+    if (is_post && strcmp(req->path, "/api/logs/clear") == 0) {
+        log_clear();
+        send_json(fd, "200 OK", "{\"ok\":true}");
+        return;
+    }
+    if (is_get && strcmp(req->path, "/api/update/check") == 0) {
+        handle_update_check(fd);
+        return;
+    }
+
+    send_err(fd, "404 Not Found", "endpoint not found");
+}
+
+static void *conn_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    http_req_t req;
+    int rc = read_request(fd, &req);
+    if (rc == 0) {
+        dispatch_request(fd, &req);
+        free(req.body);
+    } else if (rc == -2) {
+        send_err(fd, "413 Payload Too Large", "request body exceeds 4 MiB limit");
+    }
+    close(fd);
+    return NULL;
+}
+
+static int open_listener(int port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_port        = htons((uint16_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 16) != 0) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+static void *accept_thread(void *arg) {
+    (void)arg;
+    while (g_web_running) {
+        int s = open_listener(g_web_port);
+        if (s < 0) {
+            usleep(500000);
+            continue;
+        }
+        g_listen_fd = s;
+        uint32_t ip = platform_own_ipv4();
+        int64_t last_ip_check = now_ms();
+
+        while (g_web_running) {
+            struct pollfd pfd = { .fd = s, .events = POLLIN, .revents = 0 };
+            int r = poll(&pfd, 1, 500);
+            if (r > 0 && (pfd.revents & POLLIN)) {
+                int c = accept(s, NULL, NULL);
+                if (c >= 0) {
+                    pthread_t ct;
+                    if (pthread_create(&ct, NULL, conn_thread, (void *)(intptr_t)c) == 0) {
+                        pthread_detach(ct);
+                    } else {
+                        close(c);
+                    }
+                }
+            } else if (r < 0 && errno != EINTR) {
+                break;
+            }
+            /* Re-bind if PS5 LAN IP changed (e.g. rest-mode wake or nanoDNS toggle) */
+            int64_t now = now_ms();
+            if (now - last_ip_check >= 5000) {
+                last_ip_check = now;
+                uint32_t cur_ip = platform_own_ipv4();
+                if (cur_ip != ip) {
+                    log_info("web: network address changed; re-binding HTTP port %d", g_web_port);
+                    break;
+                }
+            }
+        }
+        g_listen_fd = -1;
+        close(s);
+    }
+    return NULL;
+}
+
+int web_start(const char *data_dir, int port) {
+    if (g_web_running) return 0;
+    str_copy(g_data_dir, sizeof(g_data_dir), data_dir ? data_dir : "");
+    g_web_port    = port > 0 ? port : APP_DEFAULT_PORT;
+    g_web_running = 1;
+    if (pthread_create(&g_web_thr, NULL, accept_thread, NULL) != 0) {
+        g_web_running = 0;
+        return -1;
+    }
+    return 0;
+}
+
+void web_stop(void) {
+    if (!g_web_running) return;
+    g_web_running = 0;
+    if (g_listen_fd >= 0) shutdown(g_listen_fd, SHUT_RDWR);
+    pthread_join(g_web_thr, NULL);
+}
+
+int web_port(void) {
+    return g_web_port;
+}

@@ -1,0 +1,629 @@
+#ifndef __PROSPERO__
+#define _DEFAULT_SOURCE
+#endif
+#include "extractor.h"
+#include "config.h"
+#include "log.h"
+#include "platform.h"
+#include "storage.h"
+#include "util.h"
+
+#include <archive.h>
+#include <archive_entry.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define EXT_MAX_JOBS   64
+#define EXT_IO_BUF     (256 * 1024)
+
+static pthread_mutex_t g_ext_mx   = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ext_cv   = PTHREAD_COND_INITIALIZER;
+static extract_job_t   g_jobs[EXT_MAX_JOBS];
+static volatile int    g_cancel_flags[EXT_MAX_JOBS];
+static int             g_njobs    = 0;
+static int             g_next_id  = 1;
+static int             g_running  = 0;
+static pthread_t       g_worker;
+
+static const char *ext_state_str(ext_state_t s) {
+    switch (s) {
+        case EXT_QUEUED:     return "queued";
+        case EXT_EXTRACTING: return "extracting";
+        case EXT_DONE:       return "done";
+        case EXT_FAILED:     return "failed";
+        case EXT_CANCELLED:  return "cancelled";
+        default:             return "unknown";
+    }
+}
+
+int extractor_entry_path_safe(const char *entry_path) {
+    if (!entry_path || !entry_path[0]) return 0;
+    if (entry_path[0] == '/' || entry_path[0] == '\\') return 0;
+    /* Windows drive letter like C: */
+    if (entry_path[1] == ':') return 0;
+
+    const char *p = entry_path;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        const char *seg = p;
+        while (*p && *p != '/' && *p != '\\') p++;
+        size_t len = (size_t)(p - seg);
+        if (len == 2 && seg[0] == '.' && seg[1] == '.') return 0;
+    }
+    return 1;
+}
+
+static struct archive *open_archive_reader(const char *path, const char *password,
+                                           const app_config_t *cfg) {
+    struct archive *a = archive_read_new();
+    if (!a) return NULL;
+    archive_read_support_filter_all(a);
+    archive_read_support_format_all(a);
+
+    if (password && password[0]) {
+        archive_read_add_passphrase(a, password);
+    }
+    if (cfg) {
+        for (int i = 0; i < cfg->num_passwords; i++) {
+            if (cfg->passwords[i][0]) {
+                archive_read_add_passphrase(a, cfg->passwords[i]);
+            }
+        }
+    }
+
+    if (archive_read_open_filename(a, path, EXT_IO_BUF) != ARCHIVE_OK) {
+        archive_read_free(a);
+        return NULL;
+    }
+    return a;
+}
+
+int extractor_list_entries(const char *archive_path, const char *password,
+                           archive_entry_info_t **out_entries, size_t *out_count,
+                           uint64_t *out_total_bytes, char *err, size_t err_cap) {
+    *out_entries = NULL;
+    *out_count   = 0;
+    if (out_total_bytes) *out_total_bytes = 0;
+
+    char resolved[STORAGE_PATH_MAX];
+    if (storage_resolve_existing(archive_path, resolved, sizeof(resolved)) != 0) {
+        str_copy(err, err_cap, "archive path does not exist or is outside allowed storage");
+        return -1;
+    }
+
+    app_config_t cfg;
+    config_get(&cfg);
+    struct archive *a = open_archive_reader(resolved, password, &cfg);
+    if (!a) {
+        str_copy(err, err_cap, "could not open archive (unsupported format or unreadable)");
+        return -1;
+    }
+
+    size_t cap = 64, len = 0;
+    archive_entry_info_t *list = calloc(cap, sizeof(*list));
+    if (!list) {
+        archive_read_free(a);
+        str_copy(err, err_cap, "out of memory");
+        return -1;
+    }
+
+    uint64_t total = 0;
+    struct archive_entry *entry = NULL;
+    int r;
+    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        if (len == cap) {
+            if (cap >= 4096) break;
+            cap *= 2;
+            archive_entry_info_t *nl = realloc(list, cap * sizeof(*nl));
+            if (!nl) { free(list); archive_read_free(a); return -1; }
+            list = nl;
+        }
+        archive_entry_info_t *it = &list[len++];
+        memset(it, 0, sizeof(*it));
+        const char *pn = archive_entry_pathname(entry);
+        str_copy(it->pathname, sizeof(it->pathname), pn ? pn : "");
+        it->is_dir    = (archive_entry_filetype(entry) == AE_IFDIR) ? 1 : 0;
+        int64_t sz    = archive_entry_size(entry);
+        it->size      = (!it->is_dir && sz > 0) ? (uint64_t)sz : 0;
+        it->encrypted = archive_entry_is_encrypted(entry) ? 1 : 0;
+        total += it->size;
+        archive_read_data_skip(a);
+    }
+
+    if (r != ARCHIVE_EOF && r != ARCHIVE_OK && len == 0) {
+        const char *emsg = archive_error_string(a);
+        str_copy(err, err_cap, emsg ? emsg : "failed to read archive headers");
+        free(list);
+        archive_read_free(a);
+        return -1;
+    }
+
+    archive_read_free(a);
+    *out_entries = list;
+    *out_count   = len;
+    if (out_total_bytes) *out_total_bytes = total;
+    return 0;
+}
+
+static void run_extraction_job(int idx) {
+    extract_job_t local;
+    pthread_mutex_lock(&g_ext_mx);
+    local = g_jobs[idx];
+    g_jobs[idx].state      = EXT_EXTRACTING;
+    g_jobs[idx].started_at = now_sec();
+    g_jobs[idx].error[0]   = '\0';
+    pthread_mutex_unlock(&g_ext_mx);
+
+    app_config_t cfg;
+    config_get(&cfg);
+
+    /* Step 1: Pre-scan total uncompressed size & entry count + free space check */
+    uint64_t total_bytes = 0;
+    int total_files = 0;
+    struct archive *scan = open_archive_reader(local.archive_path, local.password, &cfg);
+    if (!scan) {
+        pthread_mutex_lock(&g_ext_mx);
+        g_jobs[idx].state       = EXT_FAILED;
+        g_jobs[idx].finished_at = now_sec();
+        str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "failed to open archive");
+        pthread_mutex_unlock(&g_ext_mx);
+        log_err("extract: job #%d failed to open %s", local.id, local.archive_path);
+        return;
+    }
+    struct archive_entry *entry = NULL;
+    while (archive_read_next_header(scan, &entry) == ARCHIVE_OK) {
+        if (archive_entry_filetype(entry) != AE_IFDIR) {
+            total_files++;
+            int64_t sz = archive_entry_size(entry);
+            if (sz > 0) total_bytes += (uint64_t)sz;
+        }
+        archive_read_data_skip(scan);
+    }
+    archive_read_free(scan);
+
+    /* Compute final destination directory */
+    char final_dest[STORAGE_PATH_MAX];
+    if (local.create_subfolder) {
+        const char *base = strrchr(local.archive_path, '/');
+        base = base ? base + 1 : local.archive_path;
+        char folder[256];
+        archive_strip_ext(base, folder, sizeof(folder));
+        sanitize_filename(folder, folder, sizeof(folder));
+        snprintf(final_dest, sizeof(final_dest), "%s/%s", local.dest_dir, folder);
+    } else {
+        str_copy(final_dest, sizeof(final_dest), local.dest_dir);
+    }
+
+    char validated_dest[STORAGE_PATH_MAX];
+    if (storage_resolve_target(final_dest, validated_dest, sizeof(validated_dest)) != 0 ||
+        mkdir_p(validated_dest) != 0) {
+        pthread_mutex_lock(&g_ext_mx);
+        g_jobs[idx].state       = EXT_FAILED;
+        g_jobs[idx].finished_at = now_sec();
+        str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "could not create extraction destination folder");
+        pthread_mutex_unlock(&g_ext_mx);
+        return;
+    }
+
+    /* Check free disk space if total uncompressed size is known */
+    uint64_t free_b = 0;
+    if (total_bytes > 0 && storage_free_space(validated_dest, &free_b, NULL) == 0) {
+        if (free_b < total_bytes + (32ULL * 1024 * 1024)) {
+            char need_s[32], have_s[32];
+            format_bytes(total_bytes, need_s, sizeof(need_s));
+            format_bytes(free_b, have_s, sizeof(have_s));
+            pthread_mutex_lock(&g_ext_mx);
+            g_jobs[idx].state       = EXT_FAILED;
+            g_jobs[idx].finished_at = now_sec();
+            snprintf(g_jobs[idx].error, sizeof(g_jobs[idx].error),
+                     "insufficient disk space (need %s, free %s)", need_s, have_s);
+            pthread_mutex_unlock(&g_ext_mx);
+            log_err("extract: job #%d insufficient space (%s needed, %s free)", local.id, need_s, have_s);
+            return;
+        }
+    }
+
+    pthread_mutex_lock(&g_ext_mx);
+    str_copy(g_jobs[idx].dest_dir, sizeof(g_jobs[idx].dest_dir), validated_dest);
+    g_jobs[idx].bytes_total = total_bytes;
+    g_jobs[idx].files_total = total_files;
+    pthread_mutex_unlock(&g_ext_mx);
+
+    log_info("extract: starting job #%d: %s -> %s (%d files)",
+             local.id, local.archive_path, validated_dest, total_files);
+
+    /* Step 2: Actual extraction with Zip-Slip protection & live progress */
+    struct archive *a = open_archive_reader(local.archive_path, local.password, &cfg);
+    if (!a) {
+        pthread_mutex_lock(&g_ext_mx);
+        g_jobs[idx].state       = EXT_FAILED;
+        g_jobs[idx].finished_at = now_sec();
+        str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "failed to reopen archive for extraction");
+        pthread_mutex_unlock(&g_ext_mx);
+        return;
+    }
+
+    uint64_t done_bytes = 0;
+    int done_files = 0;
+    int64_t t_start = now_ms();
+    int64_t last_awake = t_start;
+    int failed = 0, cancelled = 0;
+    char err_msg[256] = {0};
+
+    int r;
+    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        if (g_cancel_flags[idx] || !g_running) {
+            cancelled = 1;
+            break;
+        }
+        const char *pn = archive_entry_pathname(entry);
+        if (!extractor_entry_path_safe(pn)) {
+            snprintf(err_msg, sizeof(err_msg), "blocked unsafe path traversal entry: %s", pn ? pn : "(null)");
+            failed = 1;
+            break;
+        }
+
+        /* Normalize backslashes to forward slashes */
+        char rel[512];
+        str_copy(rel, sizeof(rel), pn);
+        for (char *q = rel; *q; q++) if (*q == '\\') *q = '/';
+
+        char out_path[STORAGE_PATH_MAX];
+        int n = snprintf(out_path, sizeof(out_path), "%s/%s", validated_dest, rel);
+        if (n < 0 || (size_t)n >= sizeof(out_path)) {
+            str_copy(err_msg, sizeof(err_msg), "extracted path exceeds maximum length");
+            failed = 1;
+            break;
+        }
+
+        mode_t ftype = archive_entry_filetype(entry);
+        if (ftype == AE_IFDIR) {
+            mkdir_p(out_path);
+            continue;
+        }
+        if (ftype != AE_IFREG) {
+            /* Skip symlinks/FIFOs/devices for security */
+            archive_read_data_skip(a);
+            continue;
+        }
+
+        /* Ensure parent directory exists */
+        char parent[STORAGE_PATH_MAX];
+        str_copy(parent, sizeof(parent), out_path);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash > parent) {
+            *slash = '\0';
+            mkdir_p(parent);
+        }
+
+        pthread_mutex_lock(&g_ext_mx);
+        str_copy(g_jobs[idx].current_file, sizeof(g_jobs[idx].current_file), rel);
+        pthread_mutex_unlock(&g_ext_mx);
+
+        int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            snprintf(err_msg, sizeof(err_msg), "cannot create %s: %s", rel, strerror(errno));
+            failed = 1;
+            break;
+        }
+
+        const void *buff = NULL;
+        size_t size = 0;
+        la_int64_t offset = 0;
+        int dr;
+        while ((dr = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK) {
+            if (g_cancel_flags[idx] || !g_running) {
+                cancelled = 1;
+                break;
+            }
+            if (size > 0) {
+                const uint8_t *wp = (const uint8_t *)buff;
+                size_t rem = size;
+                while (rem > 0) {
+                    ssize_t wr = write(fd, wp, rem);
+                    if (wr <= 0) {
+                        snprintf(err_msg, sizeof(err_msg), "disk write failed on %s: %s", rel, strerror(errno));
+                        failed = 1;
+                        break;
+                    }
+                    wp  += wr;
+                    rem -= (size_t)wr;
+                }
+                if (failed) break;
+                done_bytes += size;
+
+                int64_t now = now_ms();
+                int64_t elapsed = now - t_start;
+                double bps = elapsed > 0 ? ((double)done_bytes * 1000.0 / (double)elapsed) : 0.0;
+                pthread_mutex_lock(&g_ext_mx);
+                g_jobs[idx].bytes_done = done_bytes;
+                g_jobs[idx].speed_bps  = bps;
+                pthread_mutex_unlock(&g_ext_mx);
+
+                if (cfg.keep_awake && now - last_awake > 20000) {
+                    platform_keep_awake();
+                    last_awake = now;
+                }
+            }
+        }
+        close(fd);
+
+        if (cancelled) {
+            unlink(out_path);
+            break;
+        }
+        if (failed) {
+            unlink(out_path);
+            break;
+        }
+        if (dr != ARCHIVE_EOF) {
+            const char *emsg = archive_error_string(a);
+            snprintf(err_msg, sizeof(err_msg), "decompression error (%s): %s",
+                     rel, emsg ? emsg : "wrong password or corrupt archive");
+            unlink(out_path);
+            failed = 1;
+            break;
+        }
+
+        done_files++;
+        pthread_mutex_lock(&g_ext_mx);
+        g_jobs[idx].files_done = done_files;
+        pthread_mutex_unlock(&g_ext_mx);
+    }
+
+    if (!cancelled && !failed && r != ARCHIVE_EOF) {
+        const char *emsg = archive_error_string(a);
+        str_copy(err_msg, sizeof(err_msg), emsg ? emsg : "archive read failed");
+        failed = 1;
+    }
+
+    archive_read_free(a);
+
+    if (!cancelled && !failed && local.delete_source) {
+        if (unlink(local.archive_path) == 0) {
+            log_info("extract: deleted source archive %s after successful extraction", local.archive_path);
+        }
+    }
+
+    pthread_mutex_lock(&g_ext_mx);
+    g_jobs[idx].finished_at = now_sec();
+    g_jobs[idx].current_file[0] = '\0';
+    if (cancelled) {
+        g_jobs[idx].state = EXT_CANCELLED;
+        str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), "cancelled by user");
+    } else if (failed) {
+        g_jobs[idx].state = EXT_FAILED;
+        str_copy(g_jobs[idx].error, sizeof(g_jobs[idx].error), err_msg);
+    } else {
+        g_jobs[idx].state = EXT_DONE;
+        if (g_jobs[idx].bytes_total < done_bytes) g_jobs[idx].bytes_total = done_bytes;
+    }
+    pthread_mutex_unlock(&g_ext_mx);
+
+    if (cancelled) {
+        log_warn("extract: job #%d cancelled", local.id);
+    } else if (failed) {
+        log_err("extract: job #%d failed: %s", local.id, err_msg);
+        if (cfg.notify_ps5) platform_notify("Extraction Failed", err_msg);
+    } else {
+        log_info("extract: job #%d completed (%d files, %llu bytes) -> %s",
+                 local.id, done_files, (unsigned long long)done_bytes, validated_dest);
+        if (cfg.notify_ps5) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Extracted %d file(s) to %s", done_files, validated_dest);
+            platform_notify("Archive Extracted", msg);
+        }
+    }
+}
+
+static void *extractor_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        int next_idx = -1;
+        pthread_mutex_lock(&g_ext_mx);
+        while (g_running) {
+            for (int i = 0; i < g_njobs; i++) {
+                if (g_jobs[i].state == EXT_QUEUED) { next_idx = i; break; }
+            }
+            if (next_idx >= 0) break;
+            pthread_cond_wait(&g_ext_cv, &g_ext_mx);
+        }
+        int running = g_running;
+        pthread_mutex_unlock(&g_ext_mx);
+        if (!running) break;
+        if (next_idx >= 0) run_extraction_job(next_idx);
+    }
+    return NULL;
+}
+
+int extractor_init(void) {
+    pthread_mutex_lock(&g_ext_mx);
+    if (g_running) {
+        pthread_mutex_unlock(&g_ext_mx);
+        return 0;
+    }
+    g_njobs   = 0;
+    g_running = 1;
+    memset(g_jobs, 0, sizeof(g_jobs));
+    memset((void *)g_cancel_flags, 0, sizeof(g_cancel_flags));
+    pthread_mutex_unlock(&g_ext_mx);
+
+    if (pthread_create(&g_worker, NULL, extractor_thread, NULL) != 0) {
+        pthread_mutex_lock(&g_ext_mx);
+        g_running = 0;
+        pthread_mutex_unlock(&g_ext_mx);
+        return -1;
+    }
+    return 0;
+}
+
+void extractor_shutdown(void) {
+    pthread_mutex_lock(&g_ext_mx);
+    if (!g_running) {
+        pthread_mutex_unlock(&g_ext_mx);
+        return;
+    }
+    g_running = 0;
+    for (int i = 0; i < EXT_MAX_JOBS; i++) g_cancel_flags[i] = 1;
+    pthread_cond_broadcast(&g_ext_cv);
+    pthread_mutex_unlock(&g_ext_mx);
+    pthread_join(g_worker, NULL);
+}
+
+int extractor_enqueue(const char *archive_path, const char *dest_dir,
+                      const char *password, int create_subfolder, int delete_source,
+                      char *err, size_t err_cap) {
+    char src_real[STORAGE_PATH_MAX];
+    if (storage_resolve_existing(archive_path, src_real, sizeof(src_real)) != 0) {
+        str_copy(err, err_cap, "archive does not exist or is outside Sony storage");
+        return -1;
+    }
+
+    char dst_base[STORAGE_PATH_MAX];
+    if (dest_dir && dest_dir[0]) {
+        if (storage_resolve_target(dest_dir, dst_base, sizeof(dst_base)) != 0) {
+            str_copy(err, err_cap, "destination path is outside Sony storage");
+            return -1;
+        }
+    } else {
+        str_copy(dst_base, sizeof(dst_base), src_real);
+        char *slash = strrchr(dst_base, '/');
+        if (slash && slash > dst_base) *slash = '\0';
+    }
+
+    pthread_mutex_lock(&g_ext_mx);
+    if (g_njobs >= EXT_MAX_JOBS) {
+        /* Evict oldest finished job */
+        int evict = -1;
+        for (int i = 0; i < g_njobs; i++) {
+            if (g_jobs[i].state == EXT_DONE || g_jobs[i].state == EXT_FAILED || g_jobs[i].state == EXT_CANCELLED) {
+                evict = i;
+                break;
+            }
+        }
+        if (evict < 0) {
+            pthread_mutex_unlock(&g_ext_mx);
+            str_copy(err, err_cap, "extraction queue is full");
+            return -1;
+        }
+        memmove(&g_jobs[evict], &g_jobs[evict + 1], (size_t)(g_njobs - evict - 1) * sizeof(extract_job_t));
+        memmove((void *)&g_cancel_flags[evict], (void *)&g_cancel_flags[evict + 1], (size_t)(g_njobs - evict - 1) * sizeof(int));
+        g_njobs--;
+    }
+
+    int idx = g_njobs++;
+    extract_job_t *j = &g_jobs[idx];
+    memset(j, 0, sizeof(*j));
+    g_cancel_flags[idx] = 0;
+    j->id               = g_next_id++;
+    j->state            = EXT_QUEUED;
+    j->create_subfolder = create_subfolder ? 1 : 0;
+    j->delete_source    = delete_source ? 1 : 0;
+    str_copy(j->archive_path, sizeof(j->archive_path), src_real);
+    str_copy(j->dest_dir,     sizeof(j->dest_dir),     dst_base);
+    if (password && password[0]) str_copy(j->password, sizeof(j->password), password);
+    int id = j->id;
+    pthread_cond_signal(&g_ext_cv);
+    pthread_mutex_unlock(&g_ext_mx);
+
+    log_info("extract: queued job #%d (%s)", id, src_real);
+    return id;
+}
+
+int extractor_cancel(int job_id) {
+    pthread_mutex_lock(&g_ext_mx);
+    int found = 0;
+    for (int i = 0; i < g_njobs; i++) {
+        if (g_jobs[i].id == job_id) {
+            found = 1;
+            g_cancel_flags[i] = 1;
+            if (g_jobs[i].state == EXT_QUEUED) {
+                g_jobs[i].state       = EXT_CANCELLED;
+                g_jobs[i].finished_at = now_sec();
+                str_copy(g_jobs[i].error, sizeof(g_jobs[i].error), "cancelled");
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ext_mx);
+    return found ? 0 : -1;
+}
+
+int extractor_clear_finished(void) {
+    pthread_mutex_lock(&g_ext_mx);
+    int dst = 0;
+    for (int i = 0; i < g_njobs; i++) {
+        if (g_jobs[i].state == EXT_QUEUED || g_jobs[i].state == EXT_EXTRACTING) {
+            if (dst != i) {
+                g_jobs[dst]         = g_jobs[i];
+                g_cancel_flags[dst] = g_cancel_flags[i];
+            }
+            dst++;
+        }
+    }
+    g_njobs = dst;
+    pthread_mutex_unlock(&g_ext_mx);
+    return 0;
+}
+
+int extractor_is_busy(void) {
+    pthread_mutex_lock(&g_ext_mx);
+    int busy = 0;
+    for (int i = 0; i < g_njobs; i++) {
+        if (g_jobs[i].state == EXT_QUEUED || g_jobs[i].state == EXT_EXTRACTING) {
+            busy = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ext_mx);
+    return busy;
+}
+
+int extractor_get_job(int job_id, extract_job_t *out) {
+    pthread_mutex_lock(&g_ext_mx);
+    int found = 0;
+    for (int i = 0; i < g_njobs; i++) {
+        if (g_jobs[i].id == job_id) {
+            *out = g_jobs[i];
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ext_mx);
+    return found ? 0 : -1;
+}
+
+int extractor_jobs_json(char **out_json) {
+    strbuf_t sb;
+    sb_init(&sb);
+    sb_append_char(&sb, '[');
+    pthread_mutex_lock(&g_ext_mx);
+    for (int i = 0; i < g_njobs; i++) {
+        const extract_job_t *j = &g_jobs[i];
+        if (i) sb_append_char(&sb, ',');
+        sb_appendf(&sb, "{\"id\":%d,\"state\":\"%s\",\"archive_path\":", j->id, ext_state_str(j->state));
+        sb_append_json_str(&sb, j->archive_path);
+        sb_append(&sb, ",\"dest_dir\":");
+        sb_append_json_str(&sb, j->dest_dir);
+        sb_append(&sb, ",\"current_file\":");
+        sb_append_json_str(&sb, j->current_file);
+        sb_appendf(&sb, ",\"bytes_done\":%llu,\"bytes_total\":%llu,\"files_done\":%d,\"files_total\":%d,"
+                        "\"speed_bps\":%.0f,\"delete_source\":%s,\"started_at\":%lld,\"finished_at\":%lld,\"error\":",
+                   (unsigned long long)j->bytes_done, (unsigned long long)j->bytes_total,
+                   j->files_done, j->files_total, j->speed_bps,
+                   j->delete_source ? "true" : "false",
+                   (long long)j->started_at, (long long)j->finished_at);
+        sb_append_json_str(&sb, j->error);
+        sb_append_char(&sb, '}');
+    }
+    pthread_mutex_unlock(&g_ext_mx);
+    sb_append_char(&sb, ']');
+    *out_json = sb.data;
+    return sb.data ? 0 : -1;
+}

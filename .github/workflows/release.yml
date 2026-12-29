@@ -1,0 +1,83 @@
+name: Release — Build & Publish PS5 ELF
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing release tag to upload assets to (e.g. v1.0.0)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-build:
+    name: Build & Attach PS5 14.42+ ELF Release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release version
+        id: ver
+        env:
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          VERSION=$(sed -n 's/^#define APP_VERSION[[:space:]]*"\(.*\)"/\1/p' src/version.h)
+          test -n "$VERSION" || { echo "APP_VERSION missing in src/version.h"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG:-v$VERSION}" >> "$GITHUB_OUTPUT"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$VERSION" ]; then
+            echo "Release tag $TAG does not match APP_VERSION v$VERSION"
+            exit 1
+          fi
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git clang-18 lld-18 llvm-18 make pkg-config wget tar xz-utils python3 python3-pyelftools nodejs libcurl4-openssl-dev libarchive-dev
+
+      - name: Run host verification suite
+        run: make test
+
+      - name: Restore cached PS5 Payload SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ps5-payload-sdk
+          key: ps5-sdk-1442-${{ hashFiles('.github/scripts/setup-sdk.sh') }}
+
+      - name: Build PS5 Payload SDK (14.42+) + static libs
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk bash .github/scripts/setup-sdk.sh
+
+      - name: Build PS5 ELF payload
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk make ps5
+          cp ps5-realdebrid-downloader.elf "ps5-realdebrid-downloader-v${{ steps.ver.outputs.version }}.elf"
+          sha256sum ps5-realdebrid-downloader.elf "ps5-realdebrid-downloader-v${{ steps.ver.outputs.version }}.elf" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5-realdebrid-downloader-v${{ steps.ver.outputs.version }}
+          path: |
+            ps5-realdebrid-downloader.elf
+            ps5-realdebrid-downloader-v${{ steps.ver.outputs.version }}.elf
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Attach release assets
+        if: github.event_name == 'release' || github.event.inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          gh release upload "$TAG" --clobber \
+            ps5-realdebrid-downloader.elf \
+            "ps5-realdebrid-downloader-v${VER}.elf" \
+            SHA256SUMS.txt

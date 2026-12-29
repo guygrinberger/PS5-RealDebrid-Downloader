@@ -1,0 +1,1330 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="ps5-cobalt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="rd-ps5-version" content="1.0.0">
+<title>PS5 Real-Debrid Downloader</title>
+<style>
+:root {
+  --bg: #050914;
+  --bg-grad: radial-gradient(1200px 600px at 15% -10%, rgba(0, 112, 209, 0.28), transparent 60%),
+             radial-gradient(900px 500px at 88% 0%, rgba(56, 189, 248, 0.16), transparent 55%),
+             #050914;
+  --panel: rgba(15, 23, 42, 0.84);
+  --panel-solid: #0f172a;
+  --panel-2: rgba(23, 35, 61, 0.78);
+  --border: rgba(148, 163, 184, 0.16);
+  --border-hi: rgba(56, 189, 248, 0.45);
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #0ea5e9;
+  --accent-2: #2563eb;
+  --accent-glow: rgba(14, 165, 233, 0.32);
+  --green: #10b981;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --purple: #a855f7;
+  --radius: 14px;
+  --radius-sm: 9px;
+  --shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+[data-theme="rd-emerald"] {
+  --bg: #04100d;
+  --bg-grad: radial-gradient(1100px 600px at 15% -10%, rgba(16, 185, 129, 0.26), transparent 60%),
+             radial-gradient(900px 500px at 85% 0%, rgba(52, 211, 153, 0.14), transparent 55%), #04100d;
+  --panel: rgba(10, 28, 23, 0.86);
+  --panel-solid: #0a1c17;
+  --panel-2: rgba(17, 45, 36, 0.8);
+  --accent: #10b981;
+  --accent-2: #059669;
+  --accent-glow: rgba(16, 185, 129, 0.32);
+}
+[data-theme="midnight-oled"] {
+  --bg: #000000;
+  --bg-grad: radial-gradient(900px 500px at 50% -20%, rgba(56, 189, 248, 0.15), transparent 60%), #000000;
+  --panel: rgba(12, 14, 20, 0.95);
+  --panel-solid: #0c0e14;
+  --panel-2: rgba(20, 24, 34, 0.92);
+  --accent: #38bdf8;
+  --accent-2: #0284c7;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; min-height: 100%; background: var(--bg-grad); background-attachment: fixed; color: var(--text); font-family: var(--font); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: none; background: none; }
+
+.wrap { max-width: 1180px; margin: 0 auto; padding: 18px 16px 56px; }
+
+/* Demo ribbon */
+#demo-banner { display: none; background: linear-gradient(90deg, rgba(14,165,233,0.18), rgba(168,85,247,0.18)); border: 1px solid var(--border-hi); border-radius: var(--radius-sm); padding: 9px 14px; margin-bottom: 14px; font-size: 12.5px; align-items: center; justify-content: space-between; gap: 10px; }
+#demo-banner.show { display: flex; flex-wrap: wrap; }
+
+/* Topbar */
+.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 16px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(14px); margin-bottom: 16px; }
+.brand { display: flex; align-items: center; gap: 13px; }
+.brand-logo { width: 44px; height: 44px; border-radius: 12px; background: linear-gradient(135deg, var(--accent-2), var(--accent)); display: grid; place-items: center; box-shadow: 0 8px 24px var(--accent-glow); flex-shrink: 0; }
+.brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.brand-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--border); white-space: nowrap; }
+.pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.pill.ok .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.pill.warn .dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+.pill.info .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.pill.err .dot { background: var(--red); }
+
+/* Tabs */
+.tabs { display: flex; gap: 6px; padding: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 16px; overflow-x: auto; }
+.tab-btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 10px; font-weight: 600; font-size: 13.5px; color: var(--muted); transition: all 0.16s ease; white-space: nowrap; }
+.tab-btn:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+.tab-btn.active { color: #fff; background: linear-gradient(135deg, var(--accent-2), var(--accent)); box-shadow: 0 6px 18px var(--accent-glow); }
+.tab-badge { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: rgba(0,0,0,0.28); }
+.tab-pane { display: none; }
+.tab-pane.active { display: block; }
+
+/* Cards & Grid */
+.grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+@media (max-width: 880px) { .grid-2 { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); backdrop-filter: blur(12px); margin-bottom: 16px; }
+.card-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.card-title { margin: 0; font-size: 15.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); }
+
+/* Inputs & Buttons */
+label.field { display: block; margin-bottom: 12px; }
+label.field > span { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 5px; letter-spacing: 0.02em; }
+input[type="text"], input[type="password"], input[type="number"], select, textarea {
+  width: 100%; padding: 10px 12px; border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.7); border: 1px solid var(--border); color: var(--text);
+  outline: none; transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+textarea { resize: vertical; min-height: 92px; font-family: var(--mono); font-size: 12.5px; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 9px 15px; border-radius: var(--radius-sm); font-weight: 600; font-size: 13px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); transition: transform 0.1s, background 0.15s, border-color 0.15s; }
+.btn:hover { border-color: var(--border-hi); background: rgba(56, 189, 248, 0.12); }
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary { background: linear-gradient(135deg, var(--accent-2), var(--accent)); border-color: transparent; color: #fff; box-shadow: 0 6px 20px var(--accent-glow); }
+.btn-primary:hover { filter: brightness(1.08); background: linear-gradient(135deg, var(--accent-2), var(--accent)); }
+.btn-green { background: rgba(16, 185, 129, 0.18); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+.btn-green:hover { background: rgba(16, 185, 129, 0.28); }
+.btn-purple { background: rgba(168, 85, 247, 0.18); border-color: rgba(168, 85, 247, 0.45); color: #d8b4fe; }
+.btn-purple:hover { background: rgba(168, 85, 247, 0.28); }
+.btn-danger { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+.btn-danger:hover { background: rgba(239, 68, 68, 0.26); }
+.btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.row-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+
+/* Quick API key bar */
+.key-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 13px 16px; border-radius: var(--radius); background: linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(14, 165, 233, 0.1)); border: 1px solid rgba(16, 185, 129, 0.35); margin-bottom: 16px; }
+.key-bar input { flex: 1; min-width: 220px; }
+
+/* Drive cards */
+.drive-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.drive-chip { text-align: left; padding: 11px 13px; border-radius: 11px; background: rgba(2, 6, 23, 0.55); border: 1px solid var(--border); transition: all 0.15s; width: 100%; }
+.drive-chip:hover { border-color: var(--border-hi); }
+.drive-chip.selected { border-color: var(--accent); background: rgba(14, 165, 233, 0.14); box-shadow: 0 0 0 2px var(--accent-glow); }
+.drive-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 700; font-size: 13px; }
+.drive-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; display: flex; justify-content: space-between; }
+.meter { height: 6px; border-radius: 99px; background: rgba(148, 163, 184, 0.18); overflow: hidden; margin-top: 7px; }
+.meter > span { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); transition: width 0.3s ease; }
+.meter.warn > span { background: linear-gradient(90deg, #d97706, #f59e0b); }
+.meter.crit > span { background: linear-gradient(90deg, #dc2626, #ef4444); }
+
+/* Checkboxes / switches */
+.toggles { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0 14px; }
+.chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; user-select: none; }
+.chk input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+
+/* Fav chips */
+.fav-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.chip { padding: 4px 10px; border-radius: 99px; font-size: 11.5px; font-family: var(--mono); background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: var(--muted); }
+.chip:hover { color: var(--text); border-color: var(--accent); }
+
+/* Job cards */
+.job-list { display: flex; flex-direction: column; gap: 10px; }
+.job { padding: 14px 15px; border-radius: 12px; background: rgba(2, 6, 23, 0.6); border: 1px solid var(--border); }
+.job.active { border-color: rgba(14, 165, 233, 0.45); }
+.job.done { border-color: rgba(16, 185, 129, 0.35); }
+.job.failed { border-color: rgba(239, 68, 68, 0.4); }
+.job-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.job-name { font-weight: 700; font-size: 14px; word-break: break-word; }
+.job-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); margin-top: 5px; }
+.badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
+.b-blue { background: rgba(14,165,233,0.18); color: #7dd3fc; }
+.b-green { background: rgba(16,185,129,0.18); color: #6ee7b7; }
+.b-purple { background: rgba(168,85,247,0.2); color: #d8b4fe; }
+.b-amber { background: rgba(245,158,11,0.2); color: #fcd34d; }
+.b-red { background: rgba(239,68,68,0.2); color: #fca5a5; }
+.b-gray { background: rgba(148,163,184,0.16); color: #cbd5e1; }
+.pbar { height: 8px; border-radius: 99px; background: rgba(148,163,184,0.15); overflow: hidden; margin: 10px 0 8px; }
+.pbar > span { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent-2), var(--accent)); transition: width 0.25s linear; }
+.pbar.green > span { background: linear-gradient(90deg, #059669, #34d399); }
+.pbar.purple > span { background: linear-gradient(90deg, #7c3aed, #c084fc); }
+.job-err { margin-top: 7px; padding: 7px 10px; border-radius: 7px; background: rgba(239,68,68,0.12); color: #fca5a5; font-size: 12px; }
+
+/* Tables / File Browser */
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 10px 10px; text-align: left; border-bottom: 1px solid rgba(148,163,184,0.1); }
+th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
+tr:hover td { background: rgba(255,255,255,0.025); }
+.file-name { display: flex; align-items: center; gap: 8px; font-weight: 600; word-break: break-word; }
+
+/* Logs */
+.log-box { background: #020617; border: 1px solid var(--border); border-radius: 10px; padding: 12px; font-family: var(--mono); font-size: 11.8px; line-height: 1.55; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
+
+/* Modal */
+.modal-bg { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 100; }
+.modal-bg.open { display: flex; }
+.modal { width: 100%; max-width: 640px; max-height: 88vh; overflow: auto; background: var(--panel-solid); border: 1px solid var(--border-hi); border-radius: var(--radius); padding: 20px; box-shadow: 0 25px 60px rgba(0,0,0,0.7); }
+
+/* Toast */
+#toasts { position: fixed; right: 16px; bottom: 16px; z-index: 200; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
+.toast { padding: 11px 14px; border-radius: 10px; background: var(--panel-solid); border: 1px solid var(--border-hi); box-shadow: var(--shadow); font-size: 13px; animation: pop 0.18s ease; }
+.toast.ok { border-color: rgba(16,185,129,0.6); }
+.toast.err { border-color: rgba(239,68,68,0.65); color: #fecaca; }
+@keyframes pop { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.empty { text-align: center; padding: 28px 16px; color: var(--muted); font-size: 13.5px; }
+.stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.stat { padding: 12px 14px; border-radius: 11px; background: rgba(2,6,23,0.55); border: 1px solid var(--border); }
+.stat-k { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+.stat-v { font-size: 19px; font-weight: 800; margin-top: 3px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="demo-banner">
+    <span><strong>Interactive Demo Preview</strong> — Running with simulated PS5 14.42 + nanoDNS + Real-Debrid data (no console connected).</span>
+    <span class="badge b-blue">GitHub Pages Demo</span>
+  </div>
+
+  <!-- Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+        </svg>
+      </div>
+      <div>
+        <h1>PS5 Real-Debrid Downloader <span id="hdr-ver" class="badge b-blue">v1.0.0</span></h1>
+        <div class="brand-sub" id="hdr-sys">PS5 Firmware 14.42+ · Multi-Connection Direct Download &amp; Archive Extractor</div>
+      </div>
+    </div>
+    <div class="pills">
+      <span id="pill-rd" class="pill warn"><span class="dot"></span><span>RD: Not Linked</span></span>
+      <span id="pill-doh" class="pill ok"><span class="dot"></span><span>nanoDNS · DoH 1.1.1.1</span></span>
+      <span id="pill-speed" class="pill info"><span class="dot"></span><span>0.0 MB/s</span></span>
+    </div>
+  </header>
+
+  <!-- Quick Real-Debrid API Key Setup Bar -->
+  <div id="quick-key-bar" class="key-bar">
+    <div style="min-width:190px">
+      <strong>Real-Debrid API Key</strong>
+      <div style="font-size:11.5px" class="muted">Paste your private token from <a href="https://real-debrid.com/apitoken" target="_blank" rel="noopener">real-debrid.com/apitoken</a></div>
+    </div>
+    <input id="quick-key-input" type="password" placeholder="Paste Real-Debrid Private API Key here..." autocomplete="off">
+    <button class="btn btn-green" id="btn-quick-verify">Verify &amp; Save Key</button>
+  </div>
+
+  <!-- Navigation -->
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="download">Download &amp; Queue <span id="cnt-queue" class="tab-badge">0</span></button>
+    <button class="tab-btn" data-tab="cloud">Real-Debrid Cloud</button>
+    <button class="tab-btn" data-tab="storage">Sony Disks &amp; Archives</button>
+    <button class="tab-btn" data-tab="history">History</button>
+    <button class="tab-btn" data-tab="settings">Settings &amp; Logs</button>
+  </nav>
+
+  <!-- ==================== TAB 1: DOWNLOAD & QUEUE ==================== -->
+  <section id="tab-download" class="tab-pane active">
+    <div class="grid-2">
+      <!-- Left: Link Input -->
+      <div class="card">
+        <div class="card-hd">
+          <h2 class="card-title">Paste Real-Debrid Links</h2>
+          <div class="row">
+            <button class="btn btn-sm" id="btn-preview-link" title="Unrestrict first link to inspect filename & size">Unrestrict Preview</button>
+            <label class="btn btn-sm btn-purple" style="margin:0">
+              Upload .torrent
+              <input id="file-torrent" type="file" accept=".torrent" style="display:none">
+            </label>
+          </div>
+        </div>
+        <label class="field">
+          <span>Links (one per line: Real-Debrid, supported hosters, direct RD CDN, folder links, or magnet:?)</span>
+          <textarea id="dl-links" placeholder="https://real-debrid.com/d/XXXXXXXXXXXX&#10;https://1fichier.com/?xxxxxxxxxx&#10;magnet:?xt=urn:btih:..."></textarea>
+        </label>
+        <div id="preview-box" style="display:none;padding:10px 12px;border-radius:9px;background:rgba(14,165,233,0.1);border:1px solid var(--border-hi);margin-bottom:12px;font-size:12.5px"></div>
+
+        <div class="toggles">
+          <label class="chk"><input type="checkbox" id="opt-extract" checked> Auto-Extract Archive</label>
+          <label class="chk"><input type="checkbox" id="opt-subfolder" checked> Extract to Subfolder</label>
+          <label class="chk"><input type="checkbox" id="opt-del-arc"> Delete Archive After Extract</label>
+          <label class="chk"><input type="checkbox" id="opt-bypass"> Direct HTTP (Skip RD)</label>
+        </div>
+
+        <div class="row" style="margin-bottom:14px">
+          <div style="flex:1;min-width:160px">
+            <input id="opt-password" type="password" placeholder="Archive / link password (optional)" autocomplete="off">
+          </div>
+          <select id="opt-conns" style="width:190px" title="Parallel HTTP Range connections">
+            <option value="0">Connections: Auto</option>
+            <option value="1">1 connection</option>
+            <option value="4">4 connections</option>
+            <option value="8">8 connections</option>
+            <option value="12">12 connections</option>
+            <option value="16">16 connections (Max)</option>
+          </select>
+        </div>
+
+        <div class="row-between">
+          <span class="muted" style="font-size:12px">Supports ZIP, RAR4/5, 7Z, TAR, GZ, BZ2, XZ, ZST</span>
+          <button class="btn btn-primary" id="btn-start-dl">Download to PS5</button>
+        </div>
+      </div>
+
+      <!-- Right: Sony Disk Path Selector -->
+      <div class="card">
+        <div class="card-hd">
+          <h2 class="card-title">Sony Disk Destination</h2>
+          <button class="btn btn-sm" id="btn-browse-dest">Browse Folders</button>
+        </div>
+        <div id="dest-drives" class="drive-grid" style="grid-template-columns:1fr"></div>
+        <label class="field" style="margin-bottom:8px">
+          <span>Selected Console Path</span>
+          <div class="row">
+            <input id="dl-dest" type="text" value="/data/downloads" class="mono" style="flex:1">
+            <button class="btn btn-sm" id="btn-save-fav" title="Bookmark this Sony disk path">★ Save</button>
+          </div>
+        </label>
+        <div id="fav-chips" class="fav-bar"></div>
+      </div>
+    </div>
+
+    <!-- Active Queue -->
+    <div class="card">
+      <div class="card-hd">
+        <h2 class="card-title">Download Queue</h2>
+        <div class="row">
+          <button class="btn btn-sm" id="btn-pause-all">Pause All</button>
+          <button class="btn btn-sm" id="btn-resume-all">Resume All</button>
+          <button class="btn btn-sm" id="btn-clear-done">Clear Finished</button>
+        </div>
+      </div>
+      <div id="queue-list" class="job-list"></div>
+    </div>
+
+    <!-- Active Extractions -->
+    <div class="card" id="ext-card">
+      <div class="card-hd">
+        <h2 class="card-title">Archive Extractions</h2>
+        <button class="btn btn-sm" id="btn-clear-ext">Clear Finished</button>
+      </div>
+      <div id="ext-list" class="job-list"></div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 2: REAL-DEBRID CLOUD ==================== -->
+  <section id="tab-cloud" class="tab-pane">
+    <div class="card">
+      <div class="card-hd">
+        <div class="row">
+          <button class="btn btn-primary btn-sm" id="btn-cloud-dl">My RD Downloads</button>
+          <button class="btn btn-sm" id="btn-cloud-tor">My RD Torrents</button>
+        </div>
+        <div class="row">
+          <input id="cloud-search" type="text" placeholder="Filter cloud files..." style="width:210px;padding:6px 10px">
+          <button class="btn btn-sm" id="btn-cloud-refresh">Refresh</button>
+        </div>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">
+        Downloads sent from here save directly to your selected Sony Disk Path: <strong id="cloud-dest-label" class="mono">/data/downloads</strong>
+      </div>
+      <div id="cloud-body"></div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 3: SONY DISKS & ARCHIVES ==================== -->
+  <section id="tab-storage" class="tab-pane">
+    <div class="card">
+      <div class="card-hd">
+        <h2 class="card-title">Mounted Sony PS5 Disks</h2>
+        <button class="btn btn-sm" id="btn-drives-refresh">Rescan Drives</button>
+      </div>
+      <div id="storage-drives" class="drive-grid"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div>
+          <h2 class="card-title">File &amp; Archive Manager</h2>
+          <div id="storage-cur-path" class="mono muted" style="font-size:12.5px;margin-top:2px">/data</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-sm" id="btn-dir-up">↑ Up</button>
+          <button class="btn btn-sm" id="btn-dir-mkdir">+ New Folder</button>
+          <button class="btn btn-sm btn-primary" id="btn-use-dest">Use as Download Path</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Name</th><th style="width:110px">Size</th><th style="width:340px">Actions</th></tr>
+          </thead>
+          <tbody id="storage-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 4: HISTORY ==================== -->
+  <section id="tab-history" class="tab-pane">
+    <div class="card">
+      <div class="card-hd">
+        <h2 class="card-title">Completed Downloads History</h2>
+        <div class="row">
+          <button class="btn btn-sm" id="btn-hist-refresh">Refresh</button>
+          <button class="btn btn-sm btn-danger" id="btn-hist-clear">Clear History</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Host</th><th>Size</th><th>Destination</th><th>Status</th></tr>
+          </thead>
+          <tbody id="history-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 5: SETTINGS & LOGS ==================== -->
+  <section id="tab-settings" class="tab-pane">
+    <div class="grid-2">
+      <!-- Real-Debrid & Account -->
+      <div class="card">
+        <div class="card-hd">
+          <h2 class="card-title">Real-Debrid Account</h2>
+          <button class="btn btn-sm btn-green" id="btn-set-verify">Verify Key</button>
+        </div>
+        <label class="field">
+          <span>Real-Debrid Private API Key</span>
+          <div class="row">
+            <input id="set-apikey" type="password" placeholder="Paste API key from real-debrid.com/apitoken" style="flex:1">
+            <button class="btn btn-sm" id="btn-toggle-key">Show</button>
+          </div>
+        </label>
+        <div id="rd-account-card" class="stat-row" style="margin-top:12px"></div>
+      </div>
+
+      <!-- nanoDNS & Network -->
+      <div class="card">
+        <div class="card-hd">
+          <h2 class="card-title">Network &amp; nanoDNS (DoH)</h2>
+          <button class="btn btn-sm" id="btn-check-update">Check Updates</button>
+        </div>
+        <label class="field">
+          <span>DNS-over-HTTPS Resolver (bypasses nanoDNS for Real-Debrid while PSN stays blocked)</span>
+          <select id="set-doh-preset">
+            <option value="https://1.1.1.1/dns-query">Cloudflare DoH (1.1.1.1) — Recommended</option>
+            <option value="https://1.0.0.1/dns-query">Cloudflare DoH Secondary (1.0.0.1)</option>
+            <option value="https://9.9.9.9/dns-query">Quad9 DoH (9.9.9.9)</option>
+            <option value="https://8.8.8.8/dns-query">Google DoH (8.8.8.8)</option>
+            <option value="">System DNS (nanoDNS upstream forwarding)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Custom DoH URL (optional)</span>
+          <input id="set-doh-url" type="text" class="mono" placeholder="https://1.1.1.1/dns-query">
+        </label>
+        <div id="update-status" class="muted" style="font-size:12px"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <h2 class="card-title">Download, Archive &amp; Console Preferences</h2>
+        <button class="btn btn-primary" id="btn-save-settings">Save All Settings</button>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label class="field"><span>Default Sony Disk Path</span><input id="set-defpath" type="text" class="mono"></label>
+          <div class="row">
+            <label class="field" style="flex:1"><span>Connections / File (1–16)</span><input id="set-conns" type="number" min="1" max="16"></label>
+            <label class="field" style="flex:1"><span>Concurrent Downloads (1–3)</span><input id="set-conc" type="number" min="1" max="3"></label>
+            <label class="field" style="flex:1"><span>Speed Limit KB/s (0=Max)</span><input id="set-speed" type="number" min="0" step="256"></label>
+          </div>
+          <div class="row">
+            <label class="field" style="flex:1">
+              <span>File Exists Action</span>
+              <select id="set-collision">
+                <option value="rename">Auto-Rename (file (1).ext)</option>
+                <option value="overwrite">Overwrite Existing</option>
+                <option value="skip">Skip Existing</option>
+              </select>
+            </label>
+            <label class="field" style="flex:1">
+              <span>Dashboard Theme</span>
+              <select id="set-theme">
+                <option value="ps5-cobalt">PS5 Cobalt Blue</option>
+                <option value="rd-emerald">Real-Debrid Emerald</option>
+                <option value="midnight-oled">Midnight OLED</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div>
+          <label class="field">
+            <span>Saved Archive Passwords (one per line — auto-tried during extraction)</span>
+            <textarea id="set-passwords" style="min-height:80px" placeholder="Optional common archive passwords..."></textarea>
+          </label>
+          <div class="toggles" style="margin-top:4px">
+            <label class="chk"><input type="checkbox" id="set-autoext"> Auto-Extract Archives</label>
+            <label class="chk"><input type="checkbox" id="set-sub"> Extract to Subfolder</label>
+            <label class="chk"><input type="checkbox" id="set-delarc"> Delete Archive After Extract</label>
+            <label class="chk"><input type="checkbox" id="set-notify"> PS5 Toast Notifications</label>
+            <label class="chk"><input type="checkbox" id="set-awake"> Keep Console Awake While Busy</label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <h2 class="card-title">System Logs (API Keys Automatically Masked)</h2>
+        <div class="row">
+          <button class="btn btn-sm" id="btn-logs-refresh">Refresh</button>
+          <button class="btn btn-sm" id="btn-logs-copy">Copy Diagnostics</button>
+          <button class="btn btn-sm btn-danger" id="btn-logs-clear">Clear Logs</button>
+        </div>
+      </div>
+      <pre id="log-view" class="log-box">Loading logs...</pre>
+    </div>
+  </section>
+</div>
+
+<!-- Modal -->
+<div id="modal-bg" class="modal-bg" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="card-hd">
+      <h3 id="modal-title" class="card-title">Dialog</h3>
+      <button class="btn btn-sm" id="modal-close">✕</button>
+    </div>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    demo: false,
+    status: null,
+    rdUser: null,
+    cloudTab: "downloads",
+    cloudItems: [],
+    storagePath: "/data",
+    destPathInitialized: false,
+    settingsLoaded: false,
+    pollTimer: null
+  };
+
+  /* ---- Utilities ---- */
+  function fmtBytes(b) {
+    b = Number(b) || 0;
+    const u = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+    return i === 0 ? `${Math.round(b)} B` : `${b.toFixed(2)} ${u[i]}`;
+  }
+  function fmtSpeed(bps) {
+    bps = Number(bps) || 0;
+    const mb = bps / (1024 * 1024);
+    const mbps = (bps * 8) / 1e6;
+    return `${mb.toFixed(1)} MB/s (${mbps.toFixed(0)} Mbps)`;
+  }
+  function fmtEta(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    if (!sec) return "--";
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return h ? `${h}h ${m}m` : m ? `${m}m ${s}s` : `${s}s`;
+  }
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
+  }
+  function toast(msg, kind = "ok") {
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    $("toasts").appendChild(el);
+    setTimeout(() => el.remove(), 4200);
+  }
+  function openModal(title, html) {
+    $("modal-title").textContent = title;
+    $("modal-body").innerHTML = html;
+    $("modal-bg").classList.add("open");
+  }
+  function closeModal() { $("modal-bg").classList.remove("open"); }
+  $("modal-close").onclick = closeModal;
+  $("modal-bg").onclick = (e) => { if (e.target === $("modal-bg")) closeModal(); };
+
+  /* ---- Interactive Demo Mock (GitHub Pages / ?demo=1) ---- */
+  const DEMO = {
+    status: {
+      ok: true,
+      app: { name: "PS5 Real-Debrid Downloader", version: "1.0.0", min_fw: "14.42", repo: "guygrinberger/PS5-RealDebrid-Downloader", port: 8190 },
+      system: { platform: "PS5", model: "CFI-2000 (PS5 Slim)", firmware: "14.42", fw_supported: true, lan_ip: "192.168.1.42", uptime_sec: 14820 },
+      config: {
+        has_api_key: true, rd_api_key: "RD7X••••••••K92M", default_path: "/data/downloads",
+        doh_url: "https://1.1.1.1/dns-query", theme: "ps5-cobalt", connections: 8, max_concurrent: 2,
+        speed_limit_kbps: 0, auto_extract: true, delete_after_extract: false, extract_subfolder: true,
+        notify_ps5: true, keep_awake: true, collision_mode: "rename",
+        favorites: ["/data/downloads", "/mnt/ext0/Games", "/mnt/usb0/Backups", "/data/pkg"],
+        passwords: []
+      },
+      drives: [
+        { path: "/data", label: "PS5 Internal SSD (/data)", kind: "internal", free_bytes: 312 * 1073741824, total_bytes: 667 * 1073741824, writable: true },
+        { path: "/mnt/ext0", label: "M.2 / Extended Storage (/mnt/ext0)", kind: "extended", free_bytes: 1240 * 1073741824, total_bytes: 2000 * 1073741824, writable: true },
+        { path: "/mnt/usb0", label: "USB Drive 0 (/mnt/usb0)", kind: "usb", free_bytes: 186 * 1073741824, total_bytes: 256 * 1073741824, writable: true }
+      ],
+      downloads: [
+        { id: 12, state: "downloading", filename: "Homebrew_Media_Pack_4K_HDR.rar", host: "1fichier.com", dest_dir: "/mnt/ext0/Games", final_path: "/mnt/ext0/Games/Homebrew_Media_Pack_4K_HDR.rar", bytes_done: 6840000000, bytes_total: 10240000000, speed_bps: 86400000, eta_sec: 39, active_conns: 8, num_segments: 8, is_archive: true, auto_extract: true, extract_job_id: 0, status_detail: "Downloading (multi-connection)...", error: "" },
+        { id: 11, state: "done", filename: "PS5_Retro_Shaders_Collection.zip", host: "real-debrid.com", dest_dir: "/data/downloads", final_path: "/data/downloads/PS5_Retro_Shaders_Collection.zip", bytes_done: 1450000000, bytes_total: 1450000000, speed_bps: 0, eta_sec: 0, active_conns: 0, num_segments: 8, is_archive: true, auto_extract: true, extract_job_id: 5, status_detail: "downloaded (extracting archive...)", error: "" },
+        { id: 10, state: "paused", filename: "Linux_Distro_Live_Backup.tar.xz", host: "rapidgator.net", dest_dir: "/mnt/usb0/Backups", final_path: "/mnt/usb0/Backups/Linux_Distro_Live_Backup.tar.xz", bytes_done: 1920000000, bytes_total: 4200000000, speed_bps: 0, eta_sec: 0, active_conns: 0, num_segments: 8, is_archive: true, auto_extract: true, extract_job_id: 0, status_detail: "paused", error: "" }
+      ],
+      extractions: [
+        { id: 5, state: "extracting", archive_path: "/data/downloads/PS5_Retro_Shaders_Collection.zip", dest_dir: "/data/downloads/PS5_Retro_Shaders_Collection", current_file: "shaders/crt-royale-4k/lut_phosphor.png", bytes_done: 980000000, bytes_total: 1450000000, files_done: 142, files_total: 210, speed_bps: 112000000, delete_source: false, error: "" }
+      ]
+    },
+    user: { id: 901234, username: "PS5HomebrewUser", email: "user@example.com", type: "premium", premium_sec: 15897600, points: 850, expiration: "2027-06-30T23:59:59.000Z" },
+    rdDownloads: [
+      { id: "RD1", filename: "Homebrew_Media_Pack_4K_HDR.rar", filesize: 10240000000, host: "1fichier.com", download: "https://sao1.download.real-debrid.com/d/RD1/Homebrew_Media_Pack_4K_HDR.rar", link: "https://1fichier.com/?demo1", generated: "2026-12-29T17:45:00Z", is_archive: true },
+      { id: "RD2", filename: "PS5_Retro_Shaders_Collection.zip", filesize: 1450000000, host: "mega.nz", download: "https://fra2.download.real-debrid.com/d/RD2/PS5_Retro_Shaders_Collection.zip", link: "https://mega.nz/file/demo2", generated: "2026-12-29T16:12:00Z", is_archive: true },
+      { id: "RD3", filename: "Sample_Homebrew_Utility_v2.pkg", filesize: 325000000, host: "pixeldrain.com", download: "https://ams1.download.real-debrid.com/d/RD3/Sample_Homebrew_Utility_v2.pkg", link: "https://pixeldrain.com/u/demo3", generated: "2026-12-28T21:05:00Z", is_archive: false }
+    ],
+    rdTorrents: [
+      { id: "TOR1", filename: "OpenSource_4K_Demo_Reel_2026.7z", status: "downloaded", bytes: 8920000000, progress: 100, added: "2026-12-29T14:20:00Z", links: ["https://real-debrid.com/d/TOR1FILE"] },
+      { id: "TOR2", filename: "Homebrew_Fonts_And_Themes_Pack.zip", status: "downloaded", bytes: 640000000, progress: 100, added: "2026-12-27T11:10:00Z", links: ["https://real-debrid.com/d/TOR2FILE"] }
+    ],
+    storage: {
+      "/data": [
+        { name: "downloads", path: "/data/downloads", is_dir: true, is_archive: false, is_pkg: false, size: 0 },
+        { name: "pkg", path: "/data/pkg", is_dir: true, is_archive: false, is_pkg: false, size: 0 },
+        { name: "homebrew", path: "/data/homebrew", is_dir: true, is_archive: false, is_pkg: false, size: 0 },
+        { name: "PS5_Retro_Shaders_Collection.zip", path: "/data/PS5_Retro_Shaders_Collection.zip", is_dir: false, is_archive: true, is_pkg: false, size: 1450000000 },
+        { name: "Sample_Homebrew_Utility_v2.pkg", path: "/data/Sample_Homebrew_Utility_v2.pkg", is_dir: false, is_archive: false, is_pkg: true, size: 325000000 }
+      ]
+    },
+    history: [
+      { id: 11, filename: "PS5_Retro_Shaders_Collection.zip", final_path: "/data/downloads/PS5_Retro_Shaders_Collection.zip", host: "real-debrid.com", bytes_total: 1450000000, duration_sec: 18, extracted: true, state: "done" },
+      { id: 9, filename: "Sample_Homebrew_Utility_v2.pkg", final_path: "/data/pkg/Sample_Homebrew_Utility_v2.pkg", host: "pixeldrain.com", bytes_total: 325000000, duration_sec: 4, extracted: false, state: "done" }
+    ],
+    logs: "[2026-12-29 18:00:01] [INFO] PS5 Real-Debrid Downloader v1.0.0 starting (min PS5 FW 14.42, nanoDNS DoH ready)\n[2026-12-29 18:00:01] [INFO] platform: PS5 firmware 14.42 (0x14420000), min required 14.42 (OK)\n[2026-12-29 18:00:01] [INFO] platform: pid 814, rights elevation authid=ok caps=ok\n[2026-12-29 18:00:01] [INFO] config: loaded /data/ps5-rd-downloader/config.json (api_key=configured, path=/data/downloads, conn=8, doh=https://1.1.1.1/dns-query)\n[2026-12-29 18:00:02] [INFO] web: dashboard ready at http://192.168.1.42:8190\n[2026-12-29 18:03:11] [INFO] rd: verified API key (Authorization: Bearer ***) for PS5HomebrewUser (premium)\n[2026-12-29 18:04:02] [INFO] dl #12 starting Homebrew_Media_Pack_4K_HDR.rar (10240000000 bytes, segmented, conns=8) -> /mnt/ext0/Games/Homebrew_Media_Pack_4K_HDR.rar\n[2026-12-29 18:04:40] [INFO] extract: starting job #5: /data/downloads/PS5_Retro_Shaders_Collection.zip -> /data/downloads/PS5_Retro_Shaders_Collection (210 files)\n"
+  };
+
+  /* ---- API helper ---- */
+  async function api(path, opts = {}) {
+    if (state.demo) return demoApi(path, opts);
+    const headers = Object.assign({}, opts.headers || {});
+    if (opts.method === "POST") headers["X-RD-PS5"] = "1";
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.json);
+    }
+    const res = await fetch(path, { method: opts.method || "GET", headers, body: opts.body });
+    const ct = res.headers.get("content-type") || "";
+    if (ct.includes("application/json")) {
+      const data = await res.json();
+      if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+    const text = await res.text();
+    if (!res.ok) throw new Error(text || `HTTP ${res.status}`);
+    return text;
+  }
+
+  function demoApi(path, opts) {
+    if (path === "/api/status") return Promise.resolve(structuredClone(DEMO.status));
+    if (path === "/api/rd/verify") return Promise.resolve({ ok: true, user: DEMO.user });
+    if (path === "/api/rd/downloads") return Promise.resolve({ ok: true, items: DEMO.rdDownloads });
+    if (path === "/api/rd/torrents") return Promise.resolve({ ok: true, items: DEMO.rdTorrents });
+    if (path.startsWith("/api/storage/list")) {
+      const entries = DEMO.storage["/data"];
+      return Promise.resolve({ ok: true, path: state.storagePath, free_bytes: 312 * 1073741824, total_bytes: 667 * 1073741824, entries });
+    }
+    if (path === "/api/history") return Promise.resolve({ ok: true, items: DEMO.history });
+    if (path === "/api/logs") return Promise.resolve(DEMO.logs);
+    if (path === "/api/extract/preview") {
+      return Promise.resolve({ ok: true, count: 3, total_bytes: 1450000000, entries: [
+        { pathname: "shaders/crt-royale-4k/lut_phosphor.png", size: 420000000, is_dir: false, encrypted: false },
+        { pathname: "shaders/presets/ps5_oled.glslp", size: 12400, is_dir: false, encrypted: false },
+        { pathname: "README.txt", size: 4096, is_dir: false, encrypted: false }
+      ]});
+    }
+    if (path === "/api/downloads/add") {
+      const id = 13 + DEMO.status.downloads.length;
+      DEMO.status.downloads.unshift({ id, state: "downloading", filename: "Demo_RealDebrid_Archive.zip", host: "real-debrid.com", dest_dir: opts.json?.dest_dir || "/data/downloads", final_path: "", bytes_done: 125000000, bytes_total: 980000000, speed_bps: 74200000, eta_sec: 11, active_conns: 8, num_segments: 8, is_archive: true, auto_extract: true, extract_job_id: 0, status_detail: "Downloading (multi-connection)...", error: "" });
+      return Promise.resolve({ ok: true, added: 1, ids: [id] });
+    }
+    if (path === "/api/rd/unrestrict") {
+      return Promise.resolve({ ok: true, filename: "Demo_Archive_Pack.rar", filesize: 4820000000, host: "1fichier.com", download: "https://cdn.download.real-debrid.com/d/DEMO/Demo_Archive_Pack.rar", is_archive: true });
+    }
+    if (path === "/api/storage/sha256") return Promise.resolve({ ok: true, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" });
+    if (path === "/api/storage/pkg_inspect") return Promise.resolve({ ok: true, format: "PS5 PKG", content_id: "HB0001-PPSA99999_00-SAMPLEHOMEBREW01", title_id: "PPSA99999", file_size: 325000000 });
+    if (path === "/api/update/check") return Promise.resolve({ ok: true, current: "1.0.0", latest: "1.0.0", update_available: false, url: "https://github.com/guygrinberger/PS5-RealDebrid-Downloader/releases" });
+    return Promise.resolve({ ok: true });
+  }
+
+  /* ---- Renderers ---- */
+  function renderStatus(st) {
+    state.status = st;
+    const cfg = st.config || {};
+    document.documentElement.dataset.theme = cfg.theme || "ps5-cobalt";
+    $("hdr-ver").textContent = `v${st.app.version}`;
+    $("hdr-sys").textContent = `${st.system.model} · FW ${st.system.firmware} (min ${st.app.min_fw}) · http://${st.system.lan_ip}:${st.app.port}`;
+
+    /* nanoDNS / DoH pill */
+    const doh = cfg.doh_url || "";
+    const dohHost = doh ? doh.replace(/^https?:\/\//, "").split("/")[0] : "System DNS";
+    $("pill-doh").innerHTML = `<span class="dot"></span><span>nanoDNS · ${esc(doh ? "DoH " + dohHost : dohHost)}</span>`;
+
+    /* RD pill & quick setup bar */
+    const rdPill = $("pill-rd");
+    if (state.rdUser) {
+      const days = Math.floor((state.rdUser.premium_sec || 0) / 86400);
+      rdPill.className = "pill ok";
+      rdPill.innerHTML = `<span class="dot"></span><span>RD: ${esc(state.rdUser.username)} (${state.rdUser.type === "premium" ? days + "d Premium" : "Free"})</span>`;
+      $("quick-key-bar").style.display = "none";
+    } else if (cfg.has_api_key) {
+      rdPill.className = "pill ok";
+      rdPill.innerHTML = `<span class="dot"></span><span>RD: API Key Saved</span>`;
+      $("quick-key-bar").style.display = "none";
+    } else {
+      rdPill.className = "pill warn";
+      rdPill.innerHTML = `<span class="dot"></span><span>RD: Paste API Key</span>`;
+      $("quick-key-bar").style.display = "flex";
+    }
+
+    /* Speed pill & queue count */
+    const dls = st.downloads || [];
+    const activeDls = dls.filter((d) => d.state === "downloading" || d.state === "resolving" || d.state === "queued");
+    const totalBps = dls.reduce((acc, d) => acc + (d.state === "downloading" ? (d.speed_bps || 0) : 0), 0);
+    $("pill-speed").innerHTML = `<span class="dot"></span><span>${(totalBps / (1024 * 1024)).toFixed(1)} MB/s</span>`;
+    $("cnt-queue").textContent = String(activeDls.length);
+
+    if (!state.destPathInitialized && cfg.default_path) {
+      $("dl-dest").value = cfg.default_path;
+      $("opt-extract").checked = !!cfg.auto_extract;
+      $("opt-subfolder").checked = !!cfg.extract_subfolder;
+      $("opt-del-arc").checked = !!cfg.delete_after_extract;
+      state.destPathInitialized = true;
+    }
+    $("cloud-dest-label").textContent = $("dl-dest").value || cfg.default_path || "/data/downloads";
+
+    renderDestDrives(st.drives || [], cfg.favorites || []);
+    renderQueue(dls);
+    renderExtractions(st.extractions || []);
+    renderStorageDrives(st.drives || []);
+
+    if (!state.settingsLoaded) {
+      populateSettings(cfg);
+      state.settingsLoaded = true;
+    }
+  }
+
+  function renderDestDrives(drives, favs) {
+    const cur = $("dl-dest").value || "";
+    $("dest-drives").innerHTML = drives.map((d) => {
+      const used = Math.max(0, (d.total_bytes || 0) - (d.free_bytes || 0));
+      const pct = d.total_bytes ? Math.min(100, (used * 100) / d.total_bytes) : 0;
+      const sel = cur === d.path || cur.startsWith(d.path + "/");
+      const mcls = pct > 92 ? "meter crit" : pct > 80 ? "meter warn" : "meter";
+      return `<button type="button" class="drive-chip ${sel ? "selected" : ""}" data-drive="${esc(d.path)}">
+        <div class="drive-top"><span>${esc(d.label)}</span><span class="badge b-blue">${fmtBytes(d.free_bytes)} free</span></div>
+        <div class="drive-sub"><span class="mono">${esc(d.path)}</span><span>${fmtBytes(used)} / ${fmtBytes(d.total_bytes)}</span></div>
+        <div class="${mcls}"><span style="width:${pct.toFixed(1)}%"></span></div>
+      </button>`;
+    }).join("") || `<div class="empty">No mounted drives detected.</div>`;
+
+    $("dest-drives").querySelectorAll("[data-drive]").forEach((btn) => {
+      btn.onclick = () => {
+        const p = btn.dataset.drive;
+        $("dl-dest").value = p === "/data" ? "/data/downloads" : p;
+        $("cloud-dest-label").textContent = $("dl-dest").value;
+        renderDestDrives(drives, favs);
+      };
+    });
+
+    $("fav-chips").innerHTML = favs.map((f) => `<button type="button" class="chip" data-fav="${esc(f)}">★ ${esc(f)}</button>`).join("");
+    $("fav-chips").querySelectorAll("[data-fav]").forEach((b) => {
+      b.onclick = () => { $("dl-dest").value = b.dataset.fav; $("cloud-dest-label").textContent = b.dataset.fav; };
+    });
+  }
+
+  function renderQueue(dls) {
+    if (!dls.length) {
+      $("queue-list").innerHTML = `<div class="empty">Queue is empty. Paste Real-Debrid links above and pick a Sony disk path to start downloading!</div>`;
+      return;
+    }
+    $("queue-list").innerHTML = dls.map((d) => {
+      const pct = d.bytes_total > 0 ? Math.min(100, (d.bytes_done * 100) / d.bytes_total) : (d.state === "done" ? 100 : 0);
+      const badgeMap = { downloading: "b-blue", resolving: "b-amber", queued: "b-gray", paused: "b-amber", done: "b-green", failed: "b-red", cancelled: "b-gray" };
+      const cls = d.state === "downloading" ? "job active" : d.state === "done" ? "job done" : d.state === "failed" ? "job failed" : "job";
+      return `<div class="${cls}">
+        <div class="job-head">
+          <div>
+            <div class="job-name">${esc(d.filename)}</div>
+            <div class="job-meta">
+              <span class="badge ${badgeMap[d.state] || "b-gray"}">${esc(d.state)}</span>
+              ${d.host ? `<span class="badge b-gray">${esc(d.host)}</span>` : ""}
+              ${d.is_archive ? `<span class="badge b-purple">Archive</span>` : ""}
+              <span class="mono">${esc(d.dest_dir)}</span>
+            </div>
+          </div>
+          <div class="row">
+            ${d.state === "downloading" || d.state === "queued" || d.state === "resolving" ? `<button class="btn btn-sm" data-dl-act="pause" data-id="${d.id}">Pause</button>` : ""}
+            ${d.state === "paused" ? `<button class="btn btn-sm btn-green" data-dl-act="resume" data-id="${d.id}">Resume</button>` : ""}
+            ${d.state === "failed" || d.state === "cancelled" ? `<button class="btn btn-sm btn-primary" data-dl-act="retry" data-id="${d.id}">Retry</button>` : ""}
+            ${d.state === "done" && d.is_archive && d.final_path ? `<button class="btn btn-sm btn-purple" data-extract-now="${esc(d.final_path)}">Extract Now</button>` : ""}
+            ${d.state !== "done" && d.state !== "failed" && d.state !== "cancelled" ? `<button class="btn btn-sm btn-danger" data-dl-act="cancel" data-id="${d.id}">Cancel</button>` : `<button class="btn btn-sm" data-dl-act="remove" data-id="${d.id}">Remove</button>`}
+          </div>
+        </div>
+        <div class="pbar ${d.state === "done" ? "green" : ""}"><span style="width:${pct.toFixed(1)}%"></span></div>
+        <div class="row-between muted" style="font-size:12px">
+          <span>${fmtBytes(d.bytes_done)} / ${d.bytes_total ? fmtBytes(d.bytes_total) : "?"} (${pct.toFixed(1)}%) · ${esc(d.status_detail || "")}</span>
+          <span>${d.state === "downloading" ? `${fmtSpeed(d.speed_bps)} · ${d.active_conns || 1} conns · ETA ${fmtEta(d.eta_sec)}` : ""}</span>
+        </div>
+        ${d.error ? `<div class="job-err">${esc(d.error)}</div>` : ""}
+      </div>`;
+    }).join("");
+
+    $("queue-list").querySelectorAll("[data-dl-act]").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api("/api/downloads/action", { method: "POST", json: { action: b.dataset.dlAct, id: Number(b.dataset.id), delete_partial: true } });
+          pollStatus();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+    $("queue-list").querySelectorAll("[data-extract-now]").forEach((b) => {
+      b.onclick = () => showExtractModal(b.dataset.extractNow);
+    });
+  }
+
+  function renderExtractions(exts) {
+    $("ext-card").style.display = exts.length ? "block" : "none";
+    $("ext-list").innerHTML = exts.map((x) => {
+      const pct = x.bytes_total > 0 ? Math.min(100, (x.bytes_done * 100) / x.bytes_total) : (x.state === "done" ? 100 : 0);
+      const bcls = x.state === "done" ? "b-green" : x.state === "failed" ? "b-red" : "b-purple";
+      const name = x.archive_path.split("/").pop();
+      return `<div class="job ${x.state === "extracting" ? "active" : x.state === "done" ? "done" : ""}">
+        <div class="job-head">
+          <div>
+            <div class="job-name">${esc(name)} <span class="badge ${bcls}">${esc(x.state)}</span></div>
+            <div class="job-meta"><span class="mono">→ ${esc(x.dest_dir)}</span><span>${x.files_done}/${x.files_total || "?"} files</span></div>
+          </div>
+          ${x.state === "extracting" || x.state === "queued" ? `<button class="btn btn-sm btn-danger" data-ext-cancel="${x.id}">Cancel</button>` : ""}
+        </div>
+        <div class="pbar purple"><span style="width:${pct.toFixed(1)}%"></span></div>
+        <div class="row-between muted" style="font-size:12px">
+          <span class="mono">${esc(x.current_file || (x.state === "done" ? "Extraction complete" : ""))}</span>
+          <span>${fmtBytes(x.bytes_done)} / ${fmtBytes(x.bytes_total)} ${x.state === "extracting" ? `· ${(x.speed_bps / (1024*1024)).toFixed(1)} MB/s` : ""}</span>
+        </div>
+        ${x.error ? `<div class="job-err">${esc(x.error)}</div>` : ""}
+      </div>`;
+    }).join("");
+
+    $("ext-list").querySelectorAll("[data-ext-cancel]").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api("/api/extract/action", { method: "POST", json: { action: "cancel", id: Number(b.dataset.extCancel) } });
+          pollStatus();
+        } catch (e) { toast(e.message, "err"); }
+      };
+    });
+  }
+
+  function renderStorageDrives(drives) {
+    $("storage-drives").innerHTML = drives.map((d) => {
+      const used = Math.max(0, (d.total_bytes || 0) - (d.free_bytes || 0));
+      const pct = d.total_bytes ? Math.min(100, (used * 100) / d.total_bytes) : 0;
+      const sel = state.storagePath === d.path || state.storagePath.startsWith(d.path + "/");
+      const mcls = pct > 92 ? "meter crit" : pct > 80 ? "meter warn" : "meter";
+      return `<button type="button" class="drive-chip ${sel ? "selected" : ""}" data-sdrive="${esc(d.path)}">
+        <div class="drive-top"><span>${esc(d.label)}</span><span class="badge ${d.writable ? "b-green" : "b-red"}">${d.writable ? "RW" : "RO"}</span></div>
+        <div class="drive-sub"><span>${fmtBytes(d.free_bytes)} free</span><span>${fmtBytes(d.total_bytes)} total</span></div>
+        <div class="${mcls}"><span style="width:${pct.toFixed(1)}%"></span></div>
+      </button>`;
+    }).join("");
+
+    $("storage-drives").querySelectorAll("[data-sdrive]").forEach((b) => {
+      b.onclick = () => loadStorageDir(b.dataset.sdrive);
+    });
+  }
+
+  async function loadStorageDir(path) {
+    try {
+      const data = await api(`/api/storage/list?path=${encodeURIComponent(path)}`);
+      state.storagePath = data.path;
+      $("storage-cur-path").textContent = `${data.path}  (${fmtBytes(data.free_bytes)} free)`;
+      const rows = data.entries || [];
+      $("storage-rows").innerHTML = rows.length ? rows.map((e) => `<tr>
+        <td>
+          <div class="file-name">
+            <span>${e.is_dir ? "📁" : e.is_archive ? "📦" : e.is_pkg ? "🎮" : "📄"}</span>
+            ${e.is_dir ? `<a href="#" data-open-dir="${esc(e.path)}">${esc(e.name)}</a>` : `<span>${esc(e.name)}</span>`}
+            ${e.is_archive ? `<span class="badge b-purple">Archive</span>` : ""}
+            ${e.is_pkg ? `<span class="badge b-blue">PKG</span>` : ""}
+          </div>
+        </td>
+        <td class="muted">${e.is_dir ? "Folder" : fmtBytes(e.size)}</td>
+        <td>
+          <div class="row">
+            ${e.is_archive ? `<button class="btn btn-sm" data-arc-view="${esc(e.path)}">Inspect</button><button class="btn btn-sm btn-purple" data-arc-ext="${esc(e.path)}">Extract</button>` : ""}
+            ${e.is_pkg ? `<button class="btn btn-sm" data-pkg-info="${esc(e.path)}">Info</button><button class="btn btn-sm btn-green" data-pkg-inst="${esc(e.path)}">Install</button>` : ""}
+            ${!e.is_dir ? `<button class="btn btn-sm" data-sha="${esc(e.path)}">SHA-256</button>` : ""}
+            <button class="btn btn-sm btn-danger" data-del="${esc(e.path)}">Delete</button>
+          </div>
+        </td>
+      </tr>`).join("") : `<tr><td colspan="3" class="empty">Empty folder</td></tr>`;
+
+      $("storage-rows").querySelectorAll("[data-open-dir]").forEach((a) => {
+        a.onclick = (ev) => { ev.preventDefault(); loadStorageDir(a.dataset.openDir); };
+      });
+      $("storage-rows").querySelectorAll("[data-arc-view]").forEach((b) => {
+        b.onclick = () => previewArchive(b.dataset.arcView);
+      });
+      $("storage-rows").querySelectorAll("[data-arc-ext]").forEach((b) => {
+        b.onclick = () => showExtractModal(b.dataset.arcExt);
+      });
+      $("storage-rows").querySelectorAll("[data-sha]").forEach((b) => {
+        b.onclick = async () => {
+          toast("Computing SHA-256 checksum...");
+          try {
+            const r = await api("/api/storage/sha256", { method: "POST", json: { path: b.dataset.sha } });
+            openModal("SHA-256 Checksum", `<p class="muted mono">${esc(b.dataset.sha)}</p><pre class="log-box">${esc(r.sha256)}</pre>`);
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
+      $("storage-rows").querySelectorAll("[data-pkg-info]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const r = await api("/api/storage/pkg_inspect", { method: "POST", json: { path: b.dataset.pkgInfo } });
+            openModal("PKG Package Metadata", `<div class="stat-row">
+              <div class="stat"><div class="stat-k">Format</div><div class="stat-v">${esc(r.format)}</div></div>
+              <div class="stat"><div class="stat-k">Title ID</div><div class="stat-v mono">${esc(r.title_id || "Unknown")}</div></div>
+              <div class="stat"><div class="stat-k">Size</div><div class="stat-v">${fmtBytes(r.file_size)}</div></div>
+            </div><p class="muted">Content ID: <span class="mono">${esc(r.content_id || "Unknown")}</span></p>`);
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
+      $("storage-rows").querySelectorAll("[data-pkg-inst]").forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm(`Queue native PS5 installation for:\n${b.dataset.pkgInst}?`)) return;
+          try {
+            await api("/api/storage/pkg_install", { method: "POST", json: { path: b.dataset.pkgInst } });
+            toast("Queued PKG installation on PS5!");
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
+      $("storage-rows").querySelectorAll("[data-del]").forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm(`Permanently delete:\n${b.dataset.del}?`)) return;
+          try {
+            await api("/api/storage/delete", { method: "POST", json: { path: b.dataset.del } });
+            toast("Deleted successfully");
+            loadStorageDir(state.storagePath);
+          } catch (e) { toast(e.message, "err"); }
+        };
+      });
+      if (state.status) renderStorageDrives(state.status.drives || []);
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function previewArchive(archivePath) {
+    try {
+      const r = await api("/api/extract/preview", { method: "POST", json: { path: archivePath } });
+      const rows = (r.entries || []).map((e) => `<tr><td class="mono" style="font-size:12px">${e.is_dir ? "📁" : "📄"} ${esc(e.pathname)} ${e.encrypted ? "🔒" : ""}</td><td>${e.is_dir ? "" : fmtBytes(e.size)}</td></tr>`).join("");
+      openModal(`Archive Contents (${r.count} entries · ${fmtBytes(r.total_bytes)})`, `
+        <div class="row-between" style="margin-bottom:10px">
+          <span class="mono muted" style="font-size:12px">${esc(archivePath)}</span>
+          <button class="btn btn-sm btn-purple" id="m-ext-btn">Extract This Archive</button>
+        </div>
+        <div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Entry</th><th>Size</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+      $("m-ext-btn").onclick = () => showExtractModal(archivePath);
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  function showExtractModal(archivePath) {
+    const parent = archivePath.split("/").slice(0, -1).join("/") || "/data/downloads";
+    openModal("Extract Archive on PS5", `
+      <p class="mono muted" style="font-size:12px;margin-top:0">${esc(archivePath)}</p>
+      <label class="field"><span>Extract Destination Sony Disk Path</span><input id="mx-dest" type="text" class="mono" value="${esc(parent)}"></label>
+      <label class="field"><span>Archive Password (optional)</span><input id="mx-pass" type="password" placeholder="Leave blank if not encrypted"></label>
+      <div class="toggles">
+        <label class="chk"><input type="checkbox" id="mx-sub" checked> Extract into Subfolder</label>
+        <label class="chk"><input type="checkbox" id="mx-del"> Delete Archive After Extraction</label>
+      </div>
+      <div class="row" style="justify-content:flex-end">
+        <button class="btn" id="mx-cancel">Cancel</button>
+        <button class="btn btn-purple" id="mx-go">Start Extraction</button>
+      </div>`);
+    $("mx-cancel").onclick = closeModal;
+    $("mx-go").onclick = async () => {
+      try {
+        await api("/api/extract/start", { method: "POST", json: {
+          archive_path: archivePath, dest_dir: $("mx-dest").value.trim(),
+          password: $("mx-pass").value, create_subfolder: $("mx-sub").checked, delete_source: $("mx-del").checked
+        }});
+        closeModal();
+        toast("Archive extraction started!");
+        switchTab("download");
+        pollStatus();
+      } catch (e) { toast(e.message, "err"); }
+    };
+  }
+
+  /* ---- Cloud Tab ---- */
+  async function loadCloud() {
+    $("cloud-body").innerHTML = `<div class="empty">Loading Real-Debrid Cloud...</div>`;
+    try {
+      const ep = state.cloudTab === "downloads" ? "/api/rd/downloads" : "/api/rd/torrents";
+      const r = await api(ep);
+      state.cloudItems = r.items || [];
+      renderCloud();
+    } catch (e) {
+      $("cloud-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderCloud() {
+    const q = ($("cloud-search").value || "").toLowerCase().trim();
+    const list = state.cloudItems.filter((it) => !q || (it.filename || "").toLowerCase().includes(q));
+    if (!list.length) {
+      $("cloud-body").innerHTML = `<div class="empty">No items found in Real-Debrid ${state.cloudTab}.</div>`;
+      return;
+    }
+    if (state.cloudTab === "downloads") {
+      $("cloud-body").innerHTML = `<div class="table-wrap"><table><thead><tr><th>File</th><th>Host</th><th>Size</th><th>Actions</th></tr></thead><tbody>` +
+        list.map((it) => `<tr>
+          <td class="file-name">${it.is_archive ? "📦" : "📄"} ${esc(it.filename)}</td>
+          <td><span class="badge b-gray">${esc(it.host)}</span></td>
+          <td class="muted">${fmtBytes(it.filesize)}</td>
+          <td class="row">
+            <button class="btn btn-sm btn-primary" data-send-url="${esc(it.download || it.link)}">Download to PS5</button>
+            <button class="btn btn-sm btn-danger" data-del-rd-dl="${esc(it.id)}">Delete</button>
+          </td>
+        </tr>`).join("") + `</tbody></table></div>`;
+      $("cloud-body").querySelectorAll("[data-send-url]").forEach((b) => {
+        b.onclick = () => queueLinks(b.dataset.sendUrl);
+      });
+      $("cloud-body").querySelectorAll("[data-del-rd-dl]").forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm("Delete this item from your Real-Debrid cloud history?")) return;
+          try { await api("/api/rd/downloads/delete", { method: "POST", json: { id: b.dataset.delRdDl } }); toast("Removed from RD Cloud"); loadCloud(); }
+          catch (e) { toast(e.message, "err"); }
+        };
+      });
+    } else {
+      $("cloud-body").innerHTML = `<div class="table-wrap"><table><thead><tr><th>Torrent</th><th>Status</th><th>Size</th><th>Actions</th></tr></thead><tbody>` +
+        list.map((it) => `<tr>
+          <td class="file-name">🧲 ${esc(it.filename)}</td>
+          <td><span class="badge ${it.status === "downloaded" ? "b-green" : "b-amber"}">${esc(it.status)} (${Math.round(it.progress || 0)}%)</span></td>
+          <td class="muted">${fmtBytes(it.bytes)}</td>
+          <td class="row">
+            ${(it.links && it.links.length) ? `<button class="btn btn-sm btn-primary" data-send-tor="${esc(it.links.join("\n"))}">Download (${it.links.length})</button>` : ""}
+            <button class="btn btn-sm btn-danger" data-del-rd-tor="${esc(it.id)}">Delete</button>
+          </td>
+        </tr>`).join("") + `</tbody></table></div>`;
+      $("cloud-body").querySelectorAll("[data-send-tor]").forEach((b) => {
+        b.onclick = () => queueLinks(b.dataset.sendTor);
+      });
+      $("cloud-body").querySelectorAll("[data-del-rd-tor]").forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm("Delete this torrent from Real-Debrid cloud?")) return;
+          try { await api("/api/rd/torrents/delete", { method: "POST", json: { id: b.dataset.delRdTor } }); toast("Torrent deleted from RD Cloud"); loadCloud(); }
+          catch (e) { toast(e.message, "err"); }
+        };
+      });
+    }
+  }
+
+  /* ---- History & Logs ---- */
+  async function loadHistory() {
+    try {
+      const r = await api("/api/history");
+      const items = r.items || [];
+      $("history-rows").innerHTML = items.length ? items.map((h) => `<tr>
+        <td class="file-name">${esc(h.filename)} ${h.extracted ? `<span class="badge b-purple">Extracted</span>` : ""}</td>
+        <td class="muted">${esc(h.host)}</td>
+        <td>${fmtBytes(h.bytes_total)}</td>
+        <td class="mono muted" style="font-size:12px">${esc(h.final_path)}</td>
+        <td><span class="badge ${h.state === "done" ? "b-green" : "b-red"}">${esc(h.state)}</span></td>
+      </tr>`).join("") : `<tr><td colspan="5" class="empty">No download history yet.</td></tr>`;
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function loadLogs() {
+    try {
+      const txt = await api("/api/logs");
+      $("log-view").textContent = txt || "(No logs yet)";
+      $("log-view").scrollTop = $("log-view").scrollHeight;
+    } catch (e) { $("log-view").textContent = e.message; }
+  }
+
+  function populateSettings(cfg) {
+    $("set-apikey").value = cfg.has_api_key ? "__KEEP__" : "";
+    $("set-apikey").placeholder = cfg.has_api_key ? `Saved (${cfg.rd_api_key}) — paste new key to replace` : "Paste API key from real-debrid.com/apitoken";
+    $("set-defpath").value = cfg.default_path || "/data/downloads";
+    $("set-conns").value = cfg.connections || 8;
+    $("set-conc").value = cfg.max_concurrent || 2;
+    $("set-speed").value = cfg.speed_limit_kbps || 0;
+    $("set-collision").value = cfg.collision_mode || "rename";
+    $("set-theme").value = cfg.theme || "ps5-cobalt";
+    $("set-doh-url").value = cfg.doh_url || "";
+    const presetSel = $("set-doh-preset");
+    const match = [...presetSel.options].find((o) => o.value === (cfg.doh_url || ""));
+    if (match) presetSel.value = match.value;
+    $("set-passwords").value = (cfg.passwords || []).join("\n");
+    $("set-autoext").checked = !!cfg.auto_extract;
+    $("set-sub").checked = !!cfg.extract_subfolder;
+    $("set-delarc").checked = !!cfg.delete_after_extract;
+    $("set-notify").checked = !!cfg.notify_ps5;
+    $("set-awake").checked = !!cfg.keep_awake;
+  }
+
+  function renderAccountCard(u) {
+    if (!u) {
+      $("rd-account-card").innerHTML = `<div class="stat"><div class="stat-k">Status</div><div class="stat-v muted" style="font-size:14px">Click "Verify Key" to check Real-Debrid status</div></div>`;
+      return;
+    }
+    const days = Math.floor((u.premium_sec || 0) / 86400);
+    $("rd-account-card").innerHTML = `
+      <div class="stat"><div class="stat-k">Username</div><div class="stat-v" style="font-size:15px">${esc(u.username)}</div></div>
+      <div class="stat"><div class="stat-k">Account</div><div class="stat-v" style="font-size:15px;color:var(--green)">${esc(u.type.toUpperCase())}</div></div>
+      <div class="stat"><div class="stat-k">Premium Left</div><div class="stat-v" style="font-size:15px">${days} days</div></div>
+      <div class="stat"><div class="stat-k">Fidelity Points</div><div class="stat-v" style="font-size:15px">${u.points}</div></div>`;
+  }
+
+  /* ---- Actions ---- */
+  async function queueLinks(linksText) {
+    try {
+      const dest = $("dl-dest").value.trim() || "/data/downloads";
+      const r = await api("/api/downloads/add", { method: "POST", json: {
+        links: linksText,
+        dest_dir: dest,
+        auto_extract: $("opt-extract").checked,
+        extract_subfolder: $("opt-subfolder").checked,
+        delete_after_extract: $("opt-del-arc").checked,
+        bypass_rd: $("opt-bypass").checked,
+        password: $("opt-password").value,
+        connections: Number($("opt-conns").value) || 0
+      }});
+      toast(`Queued ${r.added} download(s) → ${dest}`);
+      switchTab("download");
+      pollStatus();
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function verifyApiKey(key, save) {
+    try {
+      const r = await api("/api/rd/verify", { method: "POST", json: { api_key: key, save } });
+      state.rdUser = r.user;
+      renderAccountCard(r.user);
+      toast(`Real-Debrid connected: ${r.user.username} (${r.user.type})`);
+      pollStatus();
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
+    if (name === "cloud") loadCloud();
+    if (name === "storage") loadStorageDir(state.storagePath || (state.status?.drives?.[0]?.path || "/data"));
+    if (name === "history") loadHistory();
+    if (name === "settings") { loadLogs(); renderAccountCard(state.rdUser); }
+  }
+
+  /* ---- Event Bindings ---- */
+  document.querySelectorAll(".tab-btn").forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
+
+  $("btn-quick-verify").onclick = () => {
+    const k = $("quick-key-input").value.trim();
+    if (!k) return toast("Please paste your Real-Debrid API key first", "err");
+    verifyApiKey(k, true);
+  };
+  $("btn-start-dl").onclick = () => {
+    const links = $("dl-links").value.trim();
+    if (!links) return toast("Paste at least one Real-Debrid or magnet link", "err");
+    queueLinks(links).then(() => { $("dl-links").value = ""; $("preview-box").style.display = "none"; });
+  };
+  $("btn-preview-link").onclick = async () => {
+    const first = $("dl-links").value.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (!first) return toast("Paste a link first", "err");
+    try {
+      const r = await api("/api/rd/unrestrict", { method: "POST", json: { link: first, password: $("opt-password").value } });
+      $("preview-box").style.display = "block";
+      $("preview-box").innerHTML = `<strong>Resolved:</strong> ${esc(r.filename)} · <strong>${fmtBytes(r.filesize)}</strong> · <span class="badge b-gray">${esc(r.host)}</span> ${r.is_archive ? `<span class="badge b-purple">Archive (Auto-Extract Ready)</span>` : ""}`;
+    } catch (e) { toast(e.message, "err"); }
+  };
+  $("file-torrent").onchange = async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const qs = new URLSearchParams({
+        dest_dir: $("dl-dest").value.trim(),
+        auto_extract: $("opt-extract").checked ? "1" : "0",
+        extract_subfolder: $("opt-subfolder").checked ? "1" : "0",
+        delete_after_extract: $("opt-del-arc").checked ? "1" : "0",
+        name: file.name
+      });
+      await api(`/api/downloads/torrent?${qs}`, { method: "POST", body: buf, headers: { "Content-Type": "application/x-bittorrent" } });
+      toast(`Uploaded ${file.name} to Real-Debrid!`);
+      pollStatus();
+    } catch (e) { toast(e.message, "err"); }
+    ev.target.value = "";
+  };
+  $("btn-browse-dest").onclick = () => {
+    state.storagePath = $("dl-dest").value.trim() || "/data";
+    switchTab("storage");
+  };
+  $("btn-save-fav").onclick = async () => {
+    const p = $("dl-dest").value.trim();
+    if (!p || !state.status) return;
+    const favs = [...new Set([...(state.status.config.favorites || []), p])].slice(0, 16);
+    try { await api("/api/config", { method: "POST", json: { favorites: favs } }); toast(`Saved favorite path: ${p}`); pollStatus(); }
+    catch (e) { toast(e.message, "err"); }
+  };
+  $("btn-pause-all").onclick = () => api("/api/downloads/action", { method: "POST", json: { action: "pause_all" } }).then(pollStatus).catch((e) => toast(e.message, "err"));
+  $("btn-resume-all").onclick = () => api("/api/downloads/action", { method: "POST", json: { action: "resume_all" } }).then(pollStatus).catch((e) => toast(e.message, "err"));
+  $("btn-clear-done").onclick = () => api("/api/downloads/action", { method: "POST", json: { action: "clear_finished" } }).then(pollStatus).catch((e) => toast(e.message, "err"));
+  $("btn-clear-ext").onclick = () => api("/api/extract/action", { method: "POST", json: { action: "clear_finished" } }).then(pollStatus).catch((e) => toast(e.message, "err"));
+
+  $("btn-cloud-dl").onclick = () => { state.cloudTab = "downloads"; $("btn-cloud-dl").classList.add("btn-primary"); $("btn-cloud-tor").classList.remove("btn-primary"); loadCloud(); };
+  $("btn-cloud-tor").onclick = () => { state.cloudTab = "torrents"; $("btn-cloud-tor").classList.add("btn-primary"); $("btn-cloud-dl").classList.remove("btn-primary"); loadCloud(); };
+  $("btn-cloud-refresh").onclick = loadCloud;
+  $("cloud-search").oninput = renderCloud;
+
+  $("btn-drives-refresh").onclick = pollStatus;
+  $("btn-dir-up").onclick = () => {
+    const parts = (state.storagePath || "/data").split("/").filter(Boolean);
+    if (parts.length > 1) { parts.pop(); loadStorageDir("/" + parts.join("/")); }
+  };
+  $("btn-dir-mkdir").onclick = async () => {
+    const name = prompt(`Create subfolder inside ${state.storagePath}:`);
+    if (!name || !name.trim()) return;
+    try {
+      await api("/api/storage/mkdir", { method: "POST", json: { path: `${state.storagePath}/${name.trim()}` } });
+      toast("Folder created");
+      loadStorageDir(state.storagePath);
+    } catch (e) { toast(e.message, "err"); }
+  };
+  $("btn-use-dest").onclick = () => {
+    $("dl-dest").value = state.storagePath;
+    $("cloud-dest-label").textContent = state.storagePath;
+    toast(`Download path set to ${state.storagePath}`);
+    switchTab("download");
+  };
+
+  $("btn-hist-refresh").onclick = loadHistory;
+  $("btn-hist-clear").onclick = async () => {
+    if (!confirm("Clear download history?")) return;
+    await api("/api/history/clear", { method: "POST" });
+    loadHistory();
+  };
+
+  $("btn-toggle-key").onclick = () => {
+    const inp = $("set-apikey");
+    inp.type = inp.type === "password" ? "text" : "password";
+    $("btn-toggle-key").textContent = inp.type === "password" ? "Show" : "Hide";
+  };
+  $("btn-set-verify").onclick = () => verifyApiKey($("set-apikey").value.trim(), true);
+  $("set-doh-preset").onchange = () => { $("set-doh-url").value = $("set-doh-preset").value; };
+  $("btn-save-settings").onclick = async () => {
+    try {
+      const pws = $("set-passwords").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      await api("/api/config", { method: "POST", json: {
+        rd_api_key: $("set-apikey").value.trim() || "__KEEP__",
+        default_path: $("set-defpath").value.trim(),
+        connections: Number($("set-conns").value) || 8,
+        max_concurrent: Number($("set-conc").value) || 2,
+        speed_limit_kbps: Number($("set-speed").value) || 0,
+        collision_mode: $("set-collision").value,
+        theme: $("set-theme").value,
+        doh_url: $("set-doh-url").value.trim(),
+        passwords: pws,
+        auto_extract: $("set-autoext").checked,
+        extract_subfolder: $("set-sub").checked,
+        delete_after_extract: $("set-delarc").checked,
+        notify_ps5: $("set-notify").checked,
+        keep_awake: $("set-awake").checked
+      }});
+      toast("Settings saved to PS5!");
+      pollStatus();
+    } catch (e) { toast(e.message, "err"); }
+  };
+  $("btn-check-update").onclick = async () => {
+    $("update-status").textContent = "Checking GitHub releases...";
+    try {
+      const r = await api("/api/update/check");
+      $("update-status").innerHTML = r.update_available
+        ? `Update available: <strong>v${esc(r.latest)}</strong> — <a href="${esc(r.url)}" target="_blank" rel="noopener">Open Release</a>`
+        : `Up to date (v${esc(r.current)}).`;
+    } catch (e) { $("update-status").textContent = e.message; }
+  };
+  $("btn-logs-refresh").onclick = loadLogs;
+  $("btn-logs-copy").onclick = async () => {
+    try { await navigator.clipboard.writeText($("log-view").textContent); toast("Masked logs copied!"); }
+    catch { toast("Copy failed — select text manually", "err"); }
+  };
+  $("btn-logs-clear").onclick = async () => { await api("/api/logs/clear", { method: "POST" }); loadLogs(); };
+
+  /* ---- Poll loop ---- */
+  async function pollStatus() {
+    try {
+      const st = await api("/api/status");
+      renderStatus(st);
+    } catch {
+      if (!state.status) {
+        state.demo = true;
+        state.rdUser = DEMO.user;
+        $("demo-banner").classList.add("show");
+        renderStatus(structuredClone(DEMO.status));
+        renderAccountCard(DEMO.user);
+      }
+    }
+  }
+
+  /* Expose hook for screenshot script */
+  window.__rdApp = { switchTab, previewArchive, showExtractModal, loadCloud, loadStorageDir, pollStatus };
+
+  if (new URLSearchParams(location.search).get("demo") === "1") {
+    state.demo = true;
+    state.rdUser = DEMO.user;
+    $("demo-banner").classList.add("show");
+  }
+  pollStatus().then(() => {
+    if (!state.demo && state.status?.config?.has_api_key) {
+      api("/api/rd/verify", { method: "POST", json: {} }).then((r) => { state.rdUser = r.user; renderStatus(state.status); }).catch(() => {});
+    }
+  });
+  state.pollTimer = setInterval(pollStatus, 2000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+build/
+dist/
+*.elf
+*.o
+*.a
+*.log
+SHA256SUMS.txt
+.DS_Store
+__pycache__/
+*.pyc
